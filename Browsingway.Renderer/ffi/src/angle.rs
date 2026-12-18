@@ -51,6 +51,18 @@ impl AngleDevice {
     pub fn make_current(&self, draw: &RenderTarget, read: &RenderTarget) -> Result<(), String> {
         self.inner.make_current(&draw.inner, &read.inner)
     }
+
+    /// surfman views of this device's EGL display and context, for WebGL: Servo's WebGL thread
+    /// renders with its own surfman device, and its frames (shared D3D11 textures) are imported
+    /// into this context through these. The context has no surfaces of its own: surfman makes it
+    /// current surfaceless and then restores whatever was bound.
+    ///
+    /// Both live as long as the process (see `create_egl`); surfman never destroys a display or
+    /// context it did not create. Call `destroy_context` on the returned context before dropping
+    /// it (surfman requires that; for a wrapped context it only forgets it).
+    pub fn surfman(&self) -> Result<(surfman::Device, surfman::Context), String> {
+        self.inner.surfman()
+    }
 }
 
 impl RenderTarget {
@@ -275,6 +287,23 @@ mod imp {
             // SAFETY: both surfaces and the context belong to this display.
             let ok = unsafe { (self.egl.make_current)(self.egl.display, draw.surface, read.surface, self.egl.context) };
             if ok == 0 { Err(format!("eglMakeCurrent failed: 0x{:x}", self.egl_error())) } else { Ok(()) }
+        }
+
+        pub fn surfman(&self) -> Result<(surfman::Device, surfman::Context), String> {
+            let connection = surfman::Connection::new().map_err(|e| format!("surfman connection: {e:?}"))?;
+            // SAFETY: the display stays initialised for the rest of the process (create_egl never
+            // tears it down) and surfman does not terminate displays it did not create.
+            let device = unsafe { connection.create_device_from_egl_display(self.egl.display as _) }
+                .map_err(|e| format!("surfman device: {e:?}"))?;
+            let native = surfman::default::context::NativeContext {
+                egl_context: self.egl.context as _,
+                egl_read_surface: std::ptr::null(),
+                egl_draw_surface: std::ptr::null(),
+            };
+            // SAFETY: the context belongs to this display and lives for the rest of the process.
+            let context = unsafe { device.create_context_from_native_context(native) }
+                .map_err(|e| format!("surfman context: {e:?}"))?;
+            Ok((device, context))
         }
 
         fn egl_error(&self) -> i32 {

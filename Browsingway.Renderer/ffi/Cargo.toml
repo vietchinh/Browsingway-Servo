@@ -10,6 +10,8 @@ publish.workspace = true
 glow.workspace = true
 gleam.workspace = true
 log.workspace = true
+# WebGL: wraps this crate's ANGLE display/context for Servo (same version and backend as Servo's).
+surfman = { version = "0.14", default-features = false, features = ["sm-angle-default"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

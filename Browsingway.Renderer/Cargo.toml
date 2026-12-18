@@ -32,7 +32,7 @@ bw-ffi = { path = "ffi" }
 # already gives isolation) and no media-gstreamer (players do not have GStreamer;
 # audio is provided by src/audio.rs instead).
 servo = { version = "=0.7.0", default-features = false, features = ["bundled", "js_jit"] }
-# Only for the `surfman::Error` type in the `RenderingContext` trait; must match servo's.
+# The surfman types in the `RenderingContext` trait (errors, WebGL surfaces); must match servo's.
 surfman = { version = "0.14", default-features = false }
 glow.workspace = true
 gleam.workspace = true
@@ -49,8 +49,9 @@ rodio = { version = "0.23", default-features = false, features = ["playback", "m
 
 [target.'cfg(windows)'.dependencies]
 # `no-wgl` makes Servo (and surfman) use ANGLE and builds libEGL.dll/libGLESv2.dll,
-# which src/frame.rs uses through bw-ffi. `clipboard` enables copy/paste in text fields.
-servo = { version = "=0.7.0", default-features = false, features = ["no-wgl", "clipboard"] }
+# which src/frame.rs uses through bw-ffi. `clipboard` enables copy/paste in text fields,
+# `webgl` WebGL 1 (its frames come in through FrameContext::create_texture).
+servo = { version = "=0.7.0", default-features = false, features = ["no-wgl", "clipboard", "webgl"] }
 
 [dev-dependencies]
 bw-testing = { path = "testing" }

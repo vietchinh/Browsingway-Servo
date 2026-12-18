@@ -6,6 +6,7 @@
 //! texture is newest (layout in `ToPluginMessages.fbs`). No pixel is copied.
 
 use std::cell::{Cell, RefCell};
+use std::mem::ManuallyDrop;
 use std::io;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -129,6 +130,52 @@ pub struct FrameContext {
     announcement: RefCell<Option<FrameBufferMessage>>,
     /// Bumped on every present, used to invalidate hit-test caches.
     frames: Cell<u64>,
+    webgl: Option<WebGl>,
+}
+
+/// Imports the frames of Servo's WebGL thread (surfman surfaces: shared D3D11 textures) into this
+/// context, as Servo's own surfman rendering contexts do.
+struct WebGl {
+    device: surfman::Device,
+    /// A view of the context, created surfaceless: it owns nothing, and surfman's
+    /// `destroy_context` would unbind the context Servo still renders with, so it is never dropped.
+    context: RefCell<ManuallyDrop<surfman::Context>>,
+}
+
+impl WebGl {
+    fn new(device: &AngleDevice) -> Option<Self> {
+        device
+            .surfman()
+            .inspect_err(|error| log::warn!("WebGL unavailable: {error}"))
+            .ok()
+            .map(|(device, context)| Self { device, context: RefCell::new(ManuallyDrop::new(context)) })
+    }
+
+    fn import(&self, surface: surfman::Surface) -> Option<(surfman::SurfaceTexture, u32, euclid::default::Size2D<i32>)> {
+        let size = self.device.surface_info(&surface).size;
+        let texture = match self.device.create_surface_texture(&mut self.context.borrow_mut(), surface) {
+            Ok(texture) => texture,
+            Err((error, surface)) => {
+                // A surfman surface must be destroyed by its owner (the WebGL thread), never dropped.
+                log::warn!("cannot show a WebGL frame: {error:?}");
+                std::mem::forget(surface);
+                return None;
+            }
+        };
+        let gl_texture = self.device.surface_texture_object(&texture).map_or(0, |texture| texture.0.get());
+        Some((texture, gl_texture, size))
+    }
+
+    fn release(&self, texture: surfman::SurfaceTexture) -> Option<surfman::Surface> {
+        match self.device.destroy_surface_texture(&mut self.context.borrow_mut(), texture) {
+            Ok(surface) => Some(surface),
+            Err((error, texture)) => {
+                log::warn!("cannot release a WebGL frame: {error:?}");
+                std::mem::forget(texture);
+                None
+            }
+        }
+    }
 }
 
 impl FrameContext {
@@ -151,6 +198,7 @@ impl FrameContext {
             generation: Cell::new(generation),
             announcement: RefCell::default(),
             frames: Cell::new(0),
+            webgl: WebGl::new(device),
         });
         context.announce();
         Ok(context)
@@ -291,6 +339,19 @@ impl RenderingContext for FrameContext {
 
     fn glow_gl_api(&self) -> Arc<glow::Context> {
         self.glow.clone()
+    }
+
+    fn create_texture(&self, surface: surfman::Surface) -> Option<(surfman::SurfaceTexture, u32, euclid::default::Size2D<i32>)> {
+        self.webgl.as_ref()?.import(surface)
+    }
+
+    fn destroy_texture(&self, texture: surfman::SurfaceTexture) -> Option<surfman::Surface> {
+        self.webgl.as_ref()?.release(texture)
+    }
+
+    /// Enables WebGL: Servo's WebGL thread creates its surfman device from this connection.
+    fn connection(&self) -> Option<surfman::Connection> {
+        self.webgl.as_ref().map(|webgl| webgl.device.connection())
     }
 
     fn refresh_driver(&self) -> Option<Rc<dyn RefreshDriver>> {

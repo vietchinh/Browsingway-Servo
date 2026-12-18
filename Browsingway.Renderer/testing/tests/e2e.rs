@@ -530,6 +530,22 @@ fn serve(body: &'static str) -> String {
 }
 
 #[test]
+fn webgl_frames_reach_the_overlay() {
+    // The canvas is cleared to blue by WebGL; red means getContext('webgl') returned nothing.
+    let url = serve(
+        "<body style='margin:0'><canvas id=c width=40 height=40></canvas><script>\
+         const gl = document.getElementById('c').getContext('webgl');\
+         if (gl) { gl.clearColor(0, 0, 1, 1); gl.clear(gl.COLOR_BUFFER_BIT); }\
+         else document.body.style.background = 'rgb(255,0,0)';</script></body>",
+    );
+    let mut plugin = Plugin::start();
+    plugin.wait_for("RendererReady", |c| c.renderer_ready.as_ref().map(|_| ()));
+    plugin.new_overlay(&url, 64, 64, 30);
+    let frame = plugin.wait_for_frame("WebGL canvas drawn", |f| close(f.rgba(10, 10), BLUE) || close(f.rgba(10, 10), [255, 0, 0, 255]));
+    assert!(close(frame.rgba(10, 10), BLUE), "WebGL is unavailable: getContext('webgl') returned null");
+}
+
+#[test]
 fn element_animate_runs_and_finishes() {
     // Servo has no Element.animate(); overlays wait for its "finish" (mopimopi hides faded-out
     // elements then). The square turns blue on "finish", at full opacity again (fill: none).
