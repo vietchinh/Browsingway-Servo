@@ -5,8 +5,15 @@ Dalamud plugin for rendering browser overlays in-game.
 
 Enables you to play in fullscreen (and G-SYNC) while having access to e.g. ACT overlays.
 
-This fork renders overlays with the Servo web engine instead of Chromium (CEF). It is not in the
-official Dalamud repository; to install it, add this custom plugin repository in Dalamud
+This fork renders overlays with the [Servo](https://servo.org) web engine
+([GitHub](https://github.com/servo/servo)) instead of Chromium (CEF).
+
+> **Servo is experimental.** It is a young engine (pre-1.0) and does not support everything
+> Chromium does: some pages may render differently or not work, video does not play, and
+> WebGL is limited to WebGL 1. ACT-style overlays are the main target. If an overlay you rely
+> on breaks, the official Browsingway (Chromium) remains the dependable choice.
+
+It is not in the official Dalamud repository; to install it, add this custom plugin repository in Dalamud
 (Settings > Experimental > Custom Plugin Repositories) and install "Browsingway (Servo)":
 
     https://github.com/vietchinh/Browsingway-Servo/releases/latest/download/pluginmaster.json
