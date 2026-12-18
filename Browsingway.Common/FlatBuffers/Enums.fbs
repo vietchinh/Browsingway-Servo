@@ -45,8 +45,7 @@ enum Cursor : ubyte
 	BrowsingwayNoCapture
 }
 
-// Bit values for MouseButtonMessage.Modifier (sent as a plain ubyte mask).
-enum InputModifier : ubyte
+enum InputModifier : ubyte (bit_flags)
 {
     None = 0,
     Shift = 1,
@@ -54,9 +53,7 @@ enum InputModifier : ubyte
     Alt = 4
 }
 
-// Bit values for MouseButtonMessage.Down/Up/Double (sent as plain uint masks).
-// Masks are plain integers on the wire because planus (Rust) cannot decode bit_flags enums.
-enum MouseButton : uint32
+enum MouseButton : uint32 (bit_flags)
 {
     None = 0,
     Primary = 1,
@@ -66,16 +63,17 @@ enum MouseButton : uint32
     Fifth = 16
 }
 
-enum KeyEventType : ubyte
-{
-    KeyDown = 0,
-    KeyUp,
-    Character
-}
-
+// Added for Servo
 enum DialogKind : ubyte
 {
     Alert = 0,
     Confirm,
     Prompt
+}
+
+enum KeyEventType : ubyte
+{
+    KeyDown = 0,
+    KeyUp,
+    Character
 }

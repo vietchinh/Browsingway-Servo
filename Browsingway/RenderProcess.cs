@@ -30,13 +30,17 @@ internal sealed class RenderProcess : IDisposable
 
 		RenderParams renderParams = new()
 		{
-			Guid = overlay.ToByteArray(),
-			PipeToRenderer = Rpc.PipeToRenderer,
-			PipeToPlugin = Rpc.PipeToPlugin,
-			StorageDir = storageDir,
+			// CEF only; the schema keeps them required.
+			CefAssemblyDir = "",
+			CefCacheDir = "",
+			DalamudAssemblyDir = "",
+			KeepAliveHandleName = "",
+			IpcChannelName = pipeName,
 			DxgiAdapterLuidLow = DxHandler.AdapterLuid.LowPart,
 			DxgiAdapterLuidHigh = DxHandler.AdapterLuid.HighPart,
 			ParentPid = Environment.ProcessId,
+			Guid = overlay.ToByteArray(),
+			StorageDir = storageDir,
 			DevTools = devTools
 		};
 

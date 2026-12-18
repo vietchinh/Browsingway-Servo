@@ -6,11 +6,11 @@ use std::os::windows::io::OwnedHandle;
 
 use interprocess::os::windows::named_pipe::{PipeListener, PipeListenerOptions, pipe_mode};
 
-/// Both pipes, created but not yet opened by the renderer. Pass `to_renderer`/`to_plugin` in
+/// Both pipes, created but not yet opened by the renderer. Pass `channel` in
 /// `RenderParams`, start the renderer, then `accept`.
 pub struct PipeServers {
-    pub to_renderer: String,
-    pub to_plugin: String,
+    /// `RenderParams.IpcChannelName` for these pipes.
+    pub channel: String,
     outbound: PipeListener<pipe_mode::None, pipe_mode::Bytes>,
     inbound: PipeListener<pipe_mode::Bytes, pipe_mode::None>,
 }
@@ -18,11 +18,11 @@ pub struct PipeServers {
 impl PipeServers {
     /// Creates the pipes; `tag` makes the names unique.
     pub fn create(tag: &str) -> io::Result<Self> {
-        let to_renderer = format!(r"\\.\pipe\bw-{tag}-in");
-        let to_plugin = format!(r"\\.\pipe\bw-{tag}-out");
+        let channel = format!("bw-{tag}");
+        let (to_renderer, to_plugin) = bw_protocol::pipe_paths(&channel);
         let outbound = PipeListenerOptions::new().path(to_renderer.as_str()).create_send_only::<pipe_mode::Bytes>()?;
         let inbound = PipeListenerOptions::new().path(to_plugin.as_str()).create_recv_only::<pipe_mode::Bytes>()?;
-        Ok(PipeServers { to_renderer, to_plugin, outbound, inbound })
+        Ok(PipeServers { channel, outbound, inbound })
     }
 
     /// Waits until the renderer opened both pipes ("to renderer" first, like the renderer) and

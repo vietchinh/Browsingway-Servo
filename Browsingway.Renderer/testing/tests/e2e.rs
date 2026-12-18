@@ -121,13 +121,16 @@ impl Plugin {
         std::fs::create_dir_all(&dir).unwrap();
         let servers = PipeServers::create(&format!("e2e-{}-{}", std::process::id(), rand_suffix())).unwrap();
         let params = RenderParams {
-            guid: GUID.to_vec(),
-            pipe_to_renderer: servers.to_renderer.clone(),
-            pipe_to_plugin: servers.to_plugin.clone(),
-            storage_dir: storage.map_or_else(|| dir.join("storage"), Path::to_path_buf).display().to_string(),
+            cef_assembly_dir: String::new(),
+            cef_cache_dir: String::new(),
+            dalamud_assembly_dir: String::new(),
             dxgi_adapter_luid_high: 0,
             dxgi_adapter_luid_low: 0,
+            ipc_channel_name: servers.channel.clone(),
+            keep_alive_handle_name: String::new(),
             parent_pid: std::process::id() as i32,
+            guid: GUID.to_vec(),
+            storage_dir: storage.map_or_else(|| dir.join("storage"), Path::to_path_buf).display().to_string(),
             dev_tools,
         };
         let arg = base64::engine::general_purpose::STANDARD.encode(params.to_bytes());

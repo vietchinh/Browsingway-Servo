@@ -9,6 +9,9 @@ namespace Browsingway;
 public class Plugin : IDalamudPlugin
 {
 	private const string _command = "/bw";
+	// Always registered: while the official Browsingway is also loaded, it owns /bw.
+	private const string _servoCommand = "/bws";
+	private bool _ownsCommand;
 
 	private readonly Dictionary<Guid, Overlay> _overlays = new();
 	private readonly string _pluginConfigDir;
@@ -55,8 +58,10 @@ public class Plugin : IDalamudPlugin
 		_settings.HydrateOverlays();
 
 		// Hook up the main BW command
-		Services.CommandManager.AddHandler(_command,
+		_ownsCommand = Services.CommandManager.AddHandler(_command,
 			new CommandInfo(HandleCommand) {HelpMessage = "Control Browsingway from the chat line! Type '/bw config' or open the settings for more info.", ShowInHelp = true});
+		Services.CommandManager.AddHandler(_servoCommand,
+			new CommandInfo(HandleCommand) {HelpMessage = "Same as /bw, for Browsingway (Servo).", ShowInHelp = true});
 
 		// Hook up render hook
 		pluginInterface.UiBuilder.Draw += Render;
@@ -76,7 +81,9 @@ public class Plugin : IDalamudPlugin
 
 		_settings.Dispose();
 
-		Services.CommandManager.RemoveHandler(_command);
+		// Never remove /bw when another plugin (the official Browsingway) owns it.
+		if (_ownsCommand) { Services.CommandManager.RemoveHandler(_command); }
+		Services.CommandManager.RemoveHandler(_servoCommand);
 
 		WndProcHandler.Shutdown();
 		DxHandler.Shutdown();

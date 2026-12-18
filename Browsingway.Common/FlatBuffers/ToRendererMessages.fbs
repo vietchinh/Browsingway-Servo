@@ -14,7 +14,7 @@ table NewOverlayMessage (fs_serializer) {
 	Zoom: float;
 	Muted: bool;
 	CustomCss: string (required);
-	// Device pixels per CSS pixel of the game window (1.0 at 96 DPI).
+	// Added for Servo: device pixels per CSS pixel of the game window (1.0 at 96 DPI).
 	DpiScale: float = 1.0;
 	Visible: bool = true;
 }
@@ -55,25 +55,18 @@ table RemoveOverlayMessage (fs_serializer) {
 
 table MouseButtonMessage (fs_serializer) {
     Guid : [ubyte] (required);
-    // Masks of MouseButton values.
-    Double : uint;
-    Down : uint;
+    Double : MouseButton;
+    Down : MouseButton;
     Leaving : bool;
-    // Mask of InputModifier values.
-    Modifier : ubyte;
-    Up : uint;
+    Modifier : InputModifier;
+    Up : MouseButton;
     WheelX : float;
     WheelY : float;
     X : float;
     Y : float;
 }
 
-table KeyEventMessage (fs_serializer) {
-    Guid : [ubyte] (required);
-    Msg : int;
-    WParam : int;
-    LParam : int;
-}
+// Added for Servo
 
 // Frames per second the overlay may paint at (1-300).
 table FramerateMessage (fs_serializer) {
@@ -109,4 +102,11 @@ table DialogResultMessage (fs_serializer) {
     ControlId : ulong;
     Confirmed : bool;
     Value : string;
+}
+
+table KeyEventMessage (fs_serializer) {
+    Guid : [ubyte] (required);
+    Msg : int;
+    WParam : int;
+    LParam : int;
 }

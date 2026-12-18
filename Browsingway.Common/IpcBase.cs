@@ -27,21 +27,14 @@ public class IpcBase : IDisposable
 	private readonly CancellationTokenSource _cancel = new();
 	private int _disposed;
 
-	/// <summary>Full path the renderer reads from (<c>\\.\pipe\...</c>).</summary>
-	public string PipeToRenderer { get; }
-
-	/// <summary>Full path the renderer writes to.</summary>
-	public string PipeToPlugin { get; }
-
 	/// <summary>The renderer closed its end (it exited or crashed). Raised on a thread-pool thread.</summary>
 	public event Action? Disconnected;
 
 	protected IpcBase(string name)
 	{
+		// The renderer derives the same names from RenderParams.IpcChannelName (bw_protocol::pipe_paths).
 		_toRenderer = new NamedPipeServerStream($"{name}-in", PipeDirection.Out, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
 		_fromRenderer = new NamedPipeServerStream($"{name}-out", PipeDirection.In, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
-		PipeToRenderer = $@"\\.\pipe\{name}-in";
-		PipeToPlugin = $@"\\.\pipe\{name}-out";
 	}
 
 	/// <summary>Starts accepting the renderer; messages sent before it connects are queued.</summary>

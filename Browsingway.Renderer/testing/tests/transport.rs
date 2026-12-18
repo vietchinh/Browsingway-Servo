@@ -24,7 +24,7 @@ fn named_pipes_carry_framed_messages_and_report_disconnects() {
     let servers = PipeServers::create(&format!("test-{}", std::process::id())).unwrap();
 
     // "Renderer": opens both pipes like src/ipc.rs and echoes every message.
-    let (a, b) = (servers.to_renderer.clone(), servers.to_plugin.clone());
+    let (a, b) = bw_protocol::pipe_paths(&servers.channel);
     let renderer = thread::spawn(move || {
         let mut reader = BufReader::new(File::open(&a).unwrap());
         let mut writer = BufWriter::new(OpenOptions::new().write(true).open(&b).unwrap());

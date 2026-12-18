@@ -92,6 +92,12 @@ impl RenderParams {
     }
 }
 
+/// The pipes of `RenderParams.IpcChannelName`, as the plugin creates them (IpcBase.cs):
+/// (to the renderer, to the plugin).
+pub fn pipe_paths(ipc_channel_name: &str) -> (String, String) {
+    (format!(r"\\.\pipe\{ipc_channel_name}-in"), format!(r"\\.\pipe\{ipc_channel_name}-out"))
+}
+
 /// A .NET `System.Guid` in its `ToByteArray()` layout.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Guid(pub [u8; 16]);
@@ -199,13 +205,16 @@ mod tests {
     #[test]
     fn render_params_round_trip() {
         let params = RenderParams {
-            guid: guid().to_vec(),
-            pipe_to_renderer: r"\\.\pipe\a".into(),
-            pipe_to_plugin: r"\\.\pipe\b".into(),
-            storage_dir: "C:\\x".into(),
+            cef_assembly_dir: String::new(),
+            cef_cache_dir: String::new(),
+            dalamud_assembly_dir: String::new(),
             dxgi_adapter_luid_high: 1,
             dxgi_adapter_luid_low: 2,
+            ipc_channel_name: "bw-1".into(),
+            keep_alive_handle_name: String::new(),
             parent_pid: 42,
+            guid: guid().to_vec(),
+            storage_dir: "C:\\x".into(),
             dev_tools: true,
         };
         assert_eq!(RenderParams::from_bytes(&params.to_bytes()).unwrap(), params);

@@ -4,9 +4,16 @@ attribute "fs_serializer";
 
 namespace Browsingway.Common.Ipc;
 
-// The renderer started and can take NewOverlay.
 table RendererReadyMessage (fs_serializer) {
+    HasDxSharedTexturesSupport : bool;
 }
+
+table UpdateTextureMessage (fs_serializer) {
+    Guid : [ubyte] (required);
+    TextureHandle : ulong;
+}
+
+// Added for Servo
 
 // A (new) frame channel for an overlay. Sent after NewOverlay and after every resize.
 //
@@ -27,11 +34,6 @@ table FrameBufferMessage (fs_serializer) {
     TextureHandles : [ulong] (required);
     // Rows are stored bottom-up (OpenGL order); draw with flipped V coordinates.
     FlipY : bool;
-}
-
-table SetCursorMessage (fs_serializer) {
-    Cursor: Cursor;
-    Guid: [ubyte] (required);
 }
 
 table SelectOption {
@@ -75,4 +77,9 @@ table HideControlMessage (fs_serializer) {
 table DevToolsMessage (fs_serializer) {
     Guid : [ubyte] (required);
     Port : ushort;
+}
+
+table SetCursorMessage (fs_serializer) {
+    Cursor: Cursor;
+    Guid: [ubyte] (required);
 }

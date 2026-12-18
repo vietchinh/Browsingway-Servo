@@ -364,6 +364,7 @@ internal class Settings : IDisposable
 		if (ImGui.CollapsingHeader("Command Help", ImGuiTreeNodeFlags.DefaultOpen))
 		{
 			// TODO: If this ever gets more than a few options, should probably colocate help with the defintion. Attributes?
+			ImGui.TextDisabled("/bws does the same, also while the official Browsingway is loaded.");
 			ImGui.Text("/bw config");
 			ImGui.Text("Open this configuration window.");
 			ImGui.Dummy(new Vector2(0, 5));

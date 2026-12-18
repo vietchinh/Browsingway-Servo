@@ -192,7 +192,8 @@ pub fn run(params: RenderParams) -> Result<(), String> {
     let guid = Guid::from_slice(&params.guid).ok_or("RenderParams.Guid must be 16 bytes")?;
 
     let (events, receiver) = mpsc::channel();
-    let outbox = ipc::connect(&params.pipe_to_renderer, &params.pipe_to_plugin, events.clone())
+    let (to_renderer, to_plugin) = bw_protocol::pipe_paths(&params.ipc_channel_name);
+    let outbox = ipc::connect(&to_renderer, &to_plugin, events.clone())
         .map_err(|e| format!("cannot open the plugin pipes: {e}"))?;
 
     // Held until the process exits: Servo keeps its profile (cookies, caches) in this directory.
@@ -210,7 +211,7 @@ pub fn run(params: RenderParams) -> Result<(), String> {
     servo.set_delegate(delegate.clone());
 
     outbox.send(RpcCall {
-        renderer_ready: Some(Box::new(RendererReadyMessage {})),
+        renderer_ready: Some(Box::new(RendererReadyMessage { has_dx_shared_textures_support: true })),
         ..Default::default()
     });
 
