@@ -4,3 +4,10 @@ obj/
 out/
 packages/
 *.sln.DotSettings.user
+Browsingway.Renderer/target/
+
+# Microsoft redistributable fetched by tools/fetch-d3dcompiler.py
+Browsingway.Renderer/redist/
+# xwin download cache
+.xwin-cache/
+__pycache__/

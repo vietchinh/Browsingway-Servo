@@ -1,6 +1,7 @@
 ﻿using Dalamud.Interface;
 using Dalamud.Bindings.ImGui;
 using System.Numerics;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace Browsingway;
@@ -15,6 +16,8 @@ internal class Settings : IDisposable
 	public event EventHandler<InlayConfiguration>? OverlayZoomed;
 	public event EventHandler<InlayConfiguration>? OverlayMuted;
 	public event EventHandler<InlayConfiguration>? OverlayUserCssChanged;
+	public event EventHandler<InlayConfiguration>? OverlayFramerateChanged;
+
 	public readonly Configuration Config;
 	private bool _actAvailable = false;
 
@@ -30,7 +33,44 @@ internal class Settings : IDisposable
 	public Settings()
 	{
 		Services.PluginInterface.UiBuilder.OpenConfigUi += () => _open = true;
-		Config = Services.PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
+		Config = Services.PluginInterface.GetPluginConfig() as Configuration ?? ImportOfficialConfiguration() ?? new Configuration();
+	}
+
+	/// <summary>
+	/// First start of this fork: take over the overlays of the official Browsingway plugin, which
+	/// Dalamud keeps as Browsingway.json next to our configuration (same format; its "$type"
+	/// entries name the old assembly and are ignored).
+	/// </summary>
+	private Configuration? ImportOfficialConfiguration()
+	{
+		if (Services.PluginInterface.ConfigFile.DirectoryName is not { } directory)
+		{
+			return null;
+		}
+
+		string path = Path.Combine(directory, "Browsingway.json");
+		if (!File.Exists(path))
+		{
+			return null;
+		}
+
+		try
+		{
+			Configuration? imported = JsonSerializer.Deserialize<Configuration>(File.ReadAllText(path), new JsonSerializerOptions { IncludeFields = true });
+			if (imported is null)
+			{
+				return null;
+			}
+
+			Services.PluginLog.Info($"Imported {imported.Inlays.Count} overlays from Browsingway");
+			Services.PluginInterface.SavePluginConfig(imported);
+			return imported;
+		}
+		catch (Exception e)
+		{
+			Services.PluginLog.Warning(e, $"Could not import overlays from {path}");
+			return null;
+		}
 	}
 
 	public void Dispose() { }
@@ -328,6 +368,7 @@ internal class Settings : IDisposable
 		if (ImGui.CollapsingHeader("Command Help", ImGuiTreeNodeFlags.DefaultOpen))
 		{
 			// TODO: If this ever gets more than a few options, should probably colocate help with the defintion. Attributes?
+			ImGui.TextDisabled("/bws does the same, also while the official Browsingway is loaded.");
 			ImGui.Text("/bw config");
 			ImGui.Text("Open this configuration window.");
 			ImGui.Dummy(new Vector2(0, 5));
@@ -416,10 +457,8 @@ internal class Settings : IDisposable
 
 			dirty = true;
 
-			// framerate changes require the recreation of the browser instance
-			// TODO: this is ugly as heck, fix once proper IPC is up and running
-			OverlayRemoved?.Invoke(this, overlayConfig);
-			OverlayAdded?.Invoke(this, overlayConfig);
+			// applied live by the renderer (no restart needed)
+			OverlayFramerateChanged?.Invoke(this, overlayConfig);
 		}
 
 		ImGui.SetNextItemWidth(100);
@@ -546,6 +585,12 @@ internal class Settings : IDisposable
 
 		ImGui.SameLine();
 		if (ImGui.Button("Open Dev Tools")) { DebugOverlay(overlayConfig); }
+
+		if (ImGui.IsItemHovered())
+		{
+			ImGui.SetTooltip("Restarts the overlay with Servo's devtools server on 127.0.0.1 and prints its address.\n" +
+			                 "Connect with Firefox: about:debugging > Setup > Network Location.");
+		}
 
 		ImGui.PopID();
 

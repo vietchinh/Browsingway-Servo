@@ -1,0 +1,69 @@
+[workspace]
+members = [".", "protocol", "ffi", "testing"]
+resolver = "2"
+
+[workspace.package]
+version = "1.8.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[workspace.dependencies]
+glow = "0.17"
+gleam = "0.15"
+log = "0.4"
+
+[package]
+name = "browsingway-renderer"
+description = "Servo-based off-screen renderer process for the Browsingway Dalamud plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "browsingway-renderer"
+path = "src/main.rs"
+
+[dependencies]
+bw-protocol = { path = "protocol" }
+bw-ffi = { path = "ffi" }
+# Servo is embedded single-process: no "multiprocess" (one overlay per renderer process
+# already gives isolation) and no media-gstreamer (players do not have GStreamer;
+# audio is provided by src/audio.rs instead).
+servo = { version = "=0.7.0", default-features = false, features = ["bundled", "js_jit"] }
+# The surfman types in the `RenderingContext` trait (errors, WebGL surfaces); must match servo's.
+surfman = { version = "0.14", default-features = false }
+glow.workspace = true
+gleam.workspace = true
+log.workspace = true
+euclid = "0.22"
+dpi = "0.1"
+url = "2"
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+env_logger = { version = "0.11", default-features = false, features = ["humantime"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
+rodio = { version = "0.23", default-features = false, features = ["playback", "mp3", "vorbis", "wav", "flac"] }
+
+[target.'cfg(windows)'.dependencies]
+# `no-wgl` makes Servo (and surfman) use ANGLE and builds libEGL.dll/libGLESv2.dll,
+# which src/frame.rs uses through bw-ffi. `clipboard` enables copy/paste in text fields,
+# `webgl` WebGL 1 (its frames come in through FrameContext::create_texture).
+servo = { version = "=0.7.0", default-features = false, features = ["no-wgl", "clipboard", "webgl"] }
+
+[dev-dependencies]
+bw-testing = { path = "testing" }
+
+[profile.release]
+debug = false
+# Cross-crate inlining (Stylo, layout, WebRender) and a smaller binary; slower release links.
+# Not `panic = "abort"`: Servo catches panics (e.g. from SVG decoding) to keep a page alive.
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.dev]
+# Servo is huge; full debug info for it would need tens of GB.
+debug = 0

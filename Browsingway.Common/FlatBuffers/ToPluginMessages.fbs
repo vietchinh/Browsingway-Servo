@@ -13,6 +13,72 @@ table UpdateTextureMessage (fs_serializer) {
     TextureHandle : ulong;
 }
 
+// Added for Servo
+
+// A (new) frame channel for an overlay. Sent after NewOverlay and after every resize.
+//
+// Frames are three shared D3D11 textures (`TextureHandles`, one per slot). The channel is a
+// small shared-memory section named `Channel` saying which slot is newest:
+//   offset 0  u32 magic 0x31465742 ("BWF1")
+//   offset 4  u32 ready word, accessed atomically: bits 0-7 slot index, bit 8 "fresh"
+//   offset 8  u32 slot count (3)
+// Triple buffering: the renderer publishes with back = xchg(ready, back | 0x100),
+// the plugin consumes when (ready & 0x100) with front = xchg(ready, front).
+// Initially the renderer owns slot 0, slot 1 is "ready" (not fresh), the plugin owns slot 2.
+table FrameBufferMessage (fs_serializer) {
+    Guid : [ubyte] (required);
+    Channel : string (required);
+    Width : int;
+    Height : int;
+    // One legacy DXGI shared handle per slot (ID3D11Device::OpenSharedResource).
+    TextureHandles : [ulong] (required);
+    // Rows are stored bottom-up (OpenGL order); draw with flipped V coordinates.
+    FlipY : bool;
+}
+
+table SelectOption {
+    Label : string;
+    // Index to report back in SelectResultMessage.Selected; -1 for group headers.
+    Index : int;
+    Disabled : bool;
+    IsGroup : bool;
+}
+
+// A <select> element wants its popup; the plugin draws it with ImGui.
+table ShowSelectMessage (fs_serializer) {
+    Guid : [ubyte] (required);
+    ControlId : ulong;
+    // Position of the <select> element in overlay pixels.
+    X : int;
+    Y : int;
+    Width : int;
+    Height : int;
+    Options : [SelectOption];
+    Selected : [int];
+    Multiple : bool;
+}
+
+// alert() / confirm() / prompt().
+table ShowDialogMessage (fs_serializer) {
+    Guid : [ubyte] (required);
+    ControlId : ulong;
+    Kind : DialogKind;
+    Message : string;
+    DefaultValue : string;
+}
+
+// The page no longer needs a popup/dialog shown earlier (navigation, element removed...).
+table HideControlMessage (fs_serializer) {
+    Guid : [ubyte] (required);
+    ControlId : ulong;
+}
+
+// The devtools server is listening; connect Firefox's about:debugging to 127.0.0.1:Port.
+table DevToolsMessage (fs_serializer) {
+    Guid : [ubyte] (required);
+    Port : ushort;
+}
+
 table SetCursorMessage (fs_serializer) {
     Cursor: Cursor;
     Guid: [ubyte] (required);

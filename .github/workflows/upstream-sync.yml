@@ -1,0 +1,47 @@
+# Keeps the fork in step with upstream Browsingway (Styr1x/Browsingway):
+# - `main` mirrors upstream `main` (fast-forward only: this fails loudly if main ever diverges);
+# - when upstream has commits `servo` lacks, opens (or keeps) a pull request main -> servo.
+#   GitHub shows any conflicts there; merge it with a merge commit, never a rebase or squash,
+#   so later syncs only bring the new upstream commits.
+# Needs Settings > Actions > General > "Allow GitHub Actions to create and approve pull requests".
+name: Upstream sync
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Mirror upstream main
+        run: |
+          git remote add upstream https://github.com/Styr1x/Browsingway
+          git fetch upstream main
+          git push origin refs/remotes/upstream/main:refs/heads/main
+
+      - name: Pull request main -> servo
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch origin servo
+          if git merge-base --is-ancestor upstream/main origin/servo; then
+            echo "servo already contains upstream main"
+            exit 0
+          fi
+          if [ -n "$(gh pr list --base servo --head main --state open --json number --jq '.[].number')" ]; then
+            echo "a sync pull request is already open"
+            exit 0
+          fi
+          gh pr create --base servo --head main \
+            --title "Merge upstream Browsingway $(git describe --tags --always upstream/main)" \
+            --body "Upstream Browsingway has new commits on main. Merge with a merge commit (not squash or rebase); resolve conflicts keeping the Servo renderer."

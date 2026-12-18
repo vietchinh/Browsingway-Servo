@@ -1,0 +1,18 @@
+[package]
+name = "bw-protocol"
+description = "Browsingway IPC protocol: planus code generated from Browsingway.Common/FlatBuffers/*.fbs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+planus = "1.3"
+# .NET Guid text (already in the lockfile through Servo).
+uuid = { version = "1", default-features = false }
+# The planus generated code derives serde traits on every type.
+serde = { version = "1", features = ["derive"] }
+
+[build-dependencies]
+planus-translation = "1.3"
+planus-codegen = "1.3"

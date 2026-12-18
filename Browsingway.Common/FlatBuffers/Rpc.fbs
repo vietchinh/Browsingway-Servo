@@ -22,4 +22,19 @@ table RpcCall(fs_serializer) {
     RendererReady: RendererReadyMessage;
     UpdateTexture: UpdateTextureMessage;
     SetCursor: SetCursorMessage;
+
+    // Added for Servo
+    // Plugin -> Renderer
+    Framerate: FramerateMessage;
+    Visibility: VisibilityMessage;
+    Focus: FocusMessage;
+    SelectResult: SelectResultMessage;
+    DialogResult: DialogResultMessage;
+
+    // Renderer -> Plugin
+    FrameBuffer: FrameBufferMessage;
+    ShowSelect: ShowSelectMessage;
+    ShowDialog: ShowDialogMessage;
+    HideControl: HideControlMessage;
+    DevTools: DevToolsMessage;
 }

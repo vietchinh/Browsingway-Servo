@@ -63,6 +63,14 @@ enum MouseButton : uint32 (bit_flags)
     Fifth = 16
 }
 
+// Added for Servo
+enum DialogKind : ubyte
+{
+    Alert = 0,
+    Confirm,
+    Prompt
+}
+
 enum KeyEventType : ubyte
 {
     KeyDown = 0,

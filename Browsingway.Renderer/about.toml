@@ -1,0 +1,24 @@
+# Third-party notices for the renderer's dependencies (tools/third-party-notices.sh).
+targets = ["x86_64-pc-windows-msvc"]
+# Only what ends up in browsingway-renderer.exe (tests and build scripts ship nothing).
+ignore-dev-dependencies = true
+ignore-build-dependencies = true
+# Our own crates (publish = false) are GPL-3.0 and covered by the repository's LICENSE.
+private = { ignore = true }
+accepted = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "MPL-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unlicense",
+    "CC0-1.0",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "OpenSSL",
+    "NCSA",
+]

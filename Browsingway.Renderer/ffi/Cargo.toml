@@ -1,0 +1,30 @@
+[package]
+name = "bw-ffi"
+description = "The only crate of the Browsingway renderer that contains unsafe code (OS + GPU FFI)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bw-protocol = { path = "../protocol" }
+glow.workspace = true
+gleam.workspace = true
+log.workspace = true
+# WebGL: wraps this crate's ANGLE display/context for Servo (same version and backend as Servo's).
+surfman = { version = "0.14", default-features = false, features = ["sm-angle-default"] }
+
+[target.'cfg(windows)'.dependencies]
+# ANGLE's EGL bindings, generated and linked by the crate that builds the ANGLE DLLs we ship
+# (same features as Servo's no-wgl build, so it is built once).
+mozangle = { version = "0.7", features = ["egl", "build_dlls"] }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Memory",
+    "Win32_System_LibraryLoader",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }

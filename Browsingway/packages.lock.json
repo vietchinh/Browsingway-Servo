@@ -14,12 +14,6 @@
         "resolved": "1.2.39",
         "contentHash": "fcFN01tDTIQqDuTwr1jUQK/geofiwjG5DycJQOnC72i1SsLAk1ELe+apBOuZ11UMQG8YKFZG1FgvjZPbqHyatg=="
       },
-      "SharedMemory": {
-        "type": "Direct",
-        "requested": "[2.3.2, )",
-        "resolved": "2.3.2",
-        "contentHash": "hH34Y9xzvdJpgf/vwyWE/zYlY4BdQS3Zolfdg+8hV9A+UQRsBWyBS62kcLO55mF4etmMoL0PswEbT3lVXJSlFw=="
-      },
       "FlatSharp.Runtime": {
         "type": "Transitive",
         "resolved": "7.9.0",
@@ -28,8 +22,7 @@
       "browsingway.common": {
         "type": "Project",
         "dependencies": {
-          "FlatSharp.Runtime": "[7.9.0, )",
-          "SharedMemory": "[2.3.2, )"
+          "FlatSharp.Runtime": "[7.9.0, )"
         }
       }
     }

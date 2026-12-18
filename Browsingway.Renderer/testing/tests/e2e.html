@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html>
+<head>
+<style>
+  html, body { margin: 0; padding: 0; background: transparent; }
+  #hit { position: absolute; left: 0; top: 0; width: 100px; height: 50px; background: rgb(255, 0, 0); cursor: pointer; }
+  #status { position: absolute; left: 0; top: 60px; width: 100px; height: 20px; background: rgb(0, 0, 0); }
+  #shim { position: absolute; left: 0; top: 90px; width: 20px; height: 20px; background: rgb(0, 0, 0); }
+  #text { position: absolute; left: 0; top: 120px; width: 100px; height: 20px; }
+  #choice { position: absolute; left: 0; top: 150px; width: 100px; height: 20px; }
+  #anim { position: absolute; left: 110px; top: 90px; width: 20px; height: 20px; background: rgb(0, 0, 0); }
+</style>
+</head>
+<body>
+  <div id="hit"></div>
+  <div id="status"></div>
+  <div id="shim"></div>
+  <div id="anim"></div>
+  <input id="text">
+  <select id="choice"><option value="a">Alpha</option><option value="b">Beta</option><optgroup label="More"><option value="c">Gamma</option></optgroup></select>
+<script>
+  const status = document.getElementById("status");
+  const set = (color) => { status.style.background = color; };
+  document.getElementById("hit").addEventListener("click", () => {
+    document.getElementById("hit").style.background = "rgb(0, 0, 255)";
+  });
+  document.getElementById("text").addEventListener("input", (e) => {
+    if (e.target.value === "hi") set("rgb(0, 255, 0)");
+  });
+  document.getElementById("choice").addEventListener("change", (e) => {
+    if (e.target.value === "c") set("rgb(255, 0, 255)");
+  });
+  // The audio shim (user script) must have run before this page script.
+  document.getElementById("shim").style.background =
+    typeof window.__browsingwayAudio === "object" && HTMLAudioElement.prototype.play.toString().indexOf("native") < 0
+      ? "rgb(0, 255, 0)" : "rgb(255, 0, 0)";
+  window.runAlert = () => { if (confirm("continue?")) set("rgb(0, 255, 255)"); };
+  window.runPrompt = () => { if (prompt("name?", "x") === "servo") set("rgb(128, 0, 128)"); };
+  // Continuous animation for framerate tests (toggled by #status color via keyboard 'a').
+  let animating = false;
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "F2") { animating = true; requestAnimationFrame(step); }
+    if (e.key === "F3") { animating = false; }
+    if (e.key === "F4") { window.runAlert(); }
+    if (e.key === "F6") { window.runPrompt(); }
+    if (e.key === "F7") {
+      // 0.1 s of silence; "ended" comes back from the renderer's audio bridge.
+      const sound = new Audio("data:audio/wav;base64,UklGRkQDAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YSADAACAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgA==");
+      sound.addEventListener("ended", () => set("rgb(255, 128, 0)"));
+      sound.play().catch(() => set("rgb(64, 64, 64)"));
+    }
+  });
+  let n = 0;
+  function step() {
+    n++;
+    document.getElementById("anim").style.background = (n % 2) ? "rgb(255,255,255)" : "rgb(0,0,0)";
+    if (animating) requestAnimationFrame(step);
+  }
+</script>
+</body>
+</html>

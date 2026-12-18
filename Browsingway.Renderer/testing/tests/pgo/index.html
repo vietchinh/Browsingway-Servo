@@ -1,0 +1,106 @@
+<!doctype html>
+<html>
+<!--
+  PGO training page (tools/build-pgo.sh), served by server.rs: a DPS meter overlay like the ones
+  people run in Browsingway. It subscribes to ACT-style CombatData over a WebSocket, parses the
+  JSON, builds rows from HTML templates, re-sorts them and animates bars on every update, and
+  uses icon images, a web font, text shadows, gradients and a hover detail panel.
+-->
+<head>
+<meta charset="utf-8">
+<style>
+	@font-face { font-family: Meter; src: url(/font.ttf); }
+	html, body { margin: 0; background: transparent; color: #f0f0f0; font: 13px/1.35 Meter, sans-serif;
+		text-shadow: 0 0 2px #000, 1px 1px 1px #000; overflow: hidden; }
+	header { display: flex; justify-content: space-between; align-items: baseline; padding: 4px 8px;
+		background: linear-gradient(to bottom, rgba(40, 44, 60, 0.9), rgba(20, 22, 30, 0.8)); border-radius: 6px 6px 0 0; }
+	header .zone { font-size: 11px; opacity: 0.7; }
+	header .dps { font-weight: bold; color: #ffd27a; }
+	#rows { list-style: none; margin: 0; padding: 0; background: rgba(15, 16, 22, 0.55); }
+	.row { position: relative; display: grid; grid-template-columns: 28px 1fr 70px 70px 50px 50px; align-items: center;
+		height: 26px; padding: 0 6px; gap: 4px; overflow: hidden; }
+	.row.you .name { color: #9fe0ff; }
+	.row .bar { position: absolute; inset: 0 auto 0 0; z-index: -1; transition: width 0.6s ease-out;
+		background: linear-gradient(to right, var(--job), transparent); opacity: 0.45; }
+	.row img { width: 22px; height: 22px; }
+	.row .num { text-align: right; font-variant-numeric: tabular-nums; }
+	.row.moved { animation: flash 0.8s ease-out; }
+	@keyframes flash { from { background: rgba(255, 255, 255, 0.25); } to { background: transparent; } }
+	.row .detail { display: none; position: absolute; right: 4px; top: 2px; padding: 0 6px; font-size: 11px;
+		background: rgba(0, 0, 0, 0.75); border-radius: 4px; }
+	.row:hover { background: rgba(255, 255, 255, 0.08); }
+	.row:hover .detail { display: block; }
+	footer { padding: 2px 8px; font-size: 11px; background: rgba(20, 22, 30, 0.8); border-radius: 0 0 6px 6px; opacity: 0.8; }
+</style>
+</head>
+<body>
+<header><span><span id="title">Waiting for ACT</span> <span class="zone" id="zone"></span></span>
+	<span><span id="duration">00:00</span> · <span class="dps" id="encdps">0</span> DPS</span></header>
+<ul id="rows"></ul>
+<footer id="status">connecting</footer>
+<script>
+"use strict";
+const JOBS = { Pld: 0, War: 1, Whm: 2, Sch: 3, Mnk: 4, Drg: 5, Brd: 6, Blm: 7 };
+const JOB_COLORS = ["#a8d2e6", "#cf2621", "#fff0dc", "#8657ff", "#d69c00", "#4164cd", "#91ba5e", "#a579d6"];
+const number = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
+const rows = new Map();
+let order = [];
+
+function rowFor(combatant) {
+	let row = rows.get(combatant.name);
+	if (!row) {
+		const job = JOBS[combatant.Job] ?? 0;
+		const template = document.createElement("template");
+		template.innerHTML = `<li class="row${combatant.name === "YOU" ? " you" : ""}" style="--job:${JOB_COLORS[job]}">
+			<div class="bar"></div><img src="/icon/${job}.png" alt=""><span class="name"></span>
+			<span class="num dps"></span><span class="num hps"></span><span class="num crit"></span><span class="num dh"></span>
+			<div class="detail"></div></li>`;
+		row = template.content.firstElementChild;
+		rows.set(combatant.name, row);
+	}
+	return row;
+}
+
+function update(row, combatant, top) {
+	const dps = parseFloat(combatant.encdps);
+	row.querySelector(".name").textContent = combatant.name;
+	row.querySelector(".dps").textContent = number.format(dps);
+	row.querySelector(".hps").textContent = number.format(parseFloat(combatant.enchps));
+	row.querySelector(".crit").textContent = combatant["crithit%"];
+	row.querySelector(".dh").textContent = combatant.DirectHitPct;
+	row.querySelector(".detail").textContent =
+		`${number.format(+combatant.damage)} dmg · max ${combatant.maxhit.replace("-", " ")} · last10 ${combatant.Last10DPS}`;
+	row.querySelector(".bar").style.width = `${(dps / top * 100).toFixed(1)}%`;
+}
+
+function render(data) {
+	const encounter = data.Encounter;
+	document.getElementById("title").textContent = encounter.title;
+	document.getElementById("zone").textContent = encounter.CurrentZoneName;
+	document.getElementById("duration").textContent = encounter.duration;
+	document.getElementById("encdps").textContent = number.format(+encounter.ENCDPS);
+	const combatants = Object.values(data.Combatant).sort((a, b) => parseFloat(b.encdps) - parseFloat(a.encdps));
+	const top = parseFloat(combatants[0].encdps);
+	const list = document.getElementById("rows");
+	combatants.forEach((combatant, rank) => {
+		const row = rowFor(combatant);
+		update(row, combatant, top);
+		row.classList.toggle("moved", order[rank] !== undefined && order[rank] !== combatant.name);
+		list.appendChild(row);
+	});
+	order = combatants.map(combatant => combatant.name);
+	document.getElementById("status").textContent = `${combatants.length} combatants · updated ${new Date().toLocaleTimeString()}`;
+}
+
+const socket = new WebSocket(new URLSearchParams(location.search).get("ws"));
+socket.onopen = () => {
+	socket.send(JSON.stringify({ call: "subscribe", events: ["CombatData"] }));
+	document.getElementById("status").textContent = "connected";
+};
+socket.onmessage = event => {
+	const data = JSON.parse(event.data);
+	if (data.type === "CombatData") render(data);
+};
+</script>
+</body>
+</html>

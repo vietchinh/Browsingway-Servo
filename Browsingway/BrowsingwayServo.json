@@ -1,0 +1,17 @@
+{
+    "Name": "Browsingway (Servo)",
+    "Author": "Styr1x, vietchinh",
+    "Punchline": "Browser overlays rendered in-game.",
+    "Description": "Renders browser overlays in-game to enable playing in fullscreen (and G-SYNC) while having access to ACT overlays.\nUse the settings button below or the '/bw config' command to configure.\nA fork of Browsingway by Styr1x, rendered with the Servo web engine instead of Chromium. Based on the BrowserHost plugin by ackwell.\nDisable the official Browsingway while using this one; your overlays are taken over on first start.",
+    "RepoUrl": "https://github.com/vietchinh/Browsingway-Servo",
+    "Tags": [
+        "framework",
+        "browser",
+        "inlay",
+        "overlay",
+        "servo",
+        "act",
+        "website"
+    ],
+    "Changelog": "- Rendering engine replaced: Chromium (CEF) -> Servo. No CEF download any more.\n- Each overlay runs in its own renderer process with its own storage.\n- Overlays from the official Browsingway are imported on first start.\n"
+}

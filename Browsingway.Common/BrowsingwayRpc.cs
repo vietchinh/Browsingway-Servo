@@ -1,79 +1,96 @@
-﻿using Browsingway.Common.Ipc;
+using Browsingway.Common.Ipc;
 using System;
-using System.Threading.Tasks;
+using System.Collections.Generic;
 
 namespace Browsingway.Common;
 
-public class BrowsingwayRpc(string name) : IpcBase(name)
+/// <summary>Typed messages between the plugin and one renderer process (one overlay).</summary>
+public class BrowsingwayRpc(string name, Guid overlay) : IpcBase(name)
 {
-	// calls from the renderer
-	public event Action<SetCursorMessage>? SetCursor;
+	private readonly byte[] _guid = overlay.ToByteArray();
+
+	// calls from the renderer (raised on a thread-pool thread)
 	public event Action<RendererReadyMessage>? RendererReady;
-	public event Action<UpdateTextureMessage>? UpdateTexture;
+	public event Action<FrameBufferMessage>? FrameBuffer;
+	public event Action<SetCursorMessage>? SetCursor;
+	public event Action<ShowSelectMessage>? ShowSelect;
+	public event Action<ShowDialogMessage>? ShowDialog;
+	public event Action<HideControlMessage>? HideControl;
+	public event Action<DevToolsMessage>? DevTools;
 
 	// calls to the renderer
-	public async Task NewOverlay(NewOverlayMessage msg)
+	public void NewOverlay(NewOverlayMessage msg)
 	{
-		await SendCall(new RpcCall() { NewOverlay = msg });
+		msg.Guid = _guid;
+		SendCall(new RpcCall { NewOverlay = msg });
 	}
 
-	public async Task Navigate(Guid id, string url)
+	public void Navigate(string url) => SendCall(new RpcCall { Navigate = new NavigateMessage { Guid = _guid, Url = url } });
+
+	public void ResizeOverlay(int width, int height) =>
+		SendCall(new RpcCall { ResizeOverlay = new ResizeOverlayMessage { Guid = _guid, Width = width, Height = height } });
+
+	public void InjectUserCss(string css) => SendCall(new RpcCall { InjectUserCss = new InjectUserCssMessage { Guid = _guid, Css = css } });
+
+	public void Zoom(float zoom) => SendCall(new RpcCall { Zoom = new ZoomMessage { Guid = _guid, Zoom = zoom } });
+
+	public void Mute(bool mute) => SendCall(new RpcCall { Mute = new MuteMessage { Guid = _guid, Mute = mute } });
+
+	public void Debug() => SendCall(new RpcCall { Debug = new DebugMessage { Guid = _guid } });
+
+	public void RemoveOverlay() => SendCall(new RpcCall { RemoveOverlay = new RemoveOverlayMessage { Guid = _guid } });
+
+	public void MouseButton(MouseButtonMessage msg)
 	{
-		await SendCall(new RpcCall() { Navigate = new NavigateMessage() { Guid = id.ToByteArray(), Url = url } });
+		msg.Guid = _guid;
+		SendCall(new RpcCall { MouseButton = msg });
 	}
 
-	public async Task ResizeOverlay(Guid id, int width, int height)
-	{
-		await SendCall(new RpcCall() { ResizeOverlay = new ResizeOverlayMessage() { Guid = id.ToByteArray(), Width = width, Height = height } });
-	}
+	public void KeyEvent(int msg, int wParam, int lParam) =>
+		SendCall(new RpcCall { KeyEvent = new KeyEventMessage { Guid = _guid, Msg = msg, WParam = wParam, LParam = lParam } });
 
-	public async Task InjectUserCss(Guid id, string css)
-	{
-		await SendCall(new RpcCall() { InjectUserCss = new InjectUserCssMessage() { Guid = id.ToByteArray(), Css = css } });
-	}
+	public void Framerate(int framerate) => SendCall(new RpcCall { Framerate = new FramerateMessage { Guid = _guid, Framerate = framerate } });
 
-	public async Task Zoom(Guid id, float zoom)
-	{
-		await SendCall(new RpcCall() { Zoom = new ZoomMessage() { Guid = id.ToByteArray(), Zoom = zoom } });
-	}
+	public void Visibility(bool visible) => SendCall(new RpcCall { Visibility = new VisibilityMessage { Guid = _guid, Visible = visible } });
 
-	public async Task Mute(Guid id, bool mute)
-	{
-		await SendCall(new RpcCall() { Mute = new MuteMessage() { Guid = id.ToByteArray(), Mute = mute } });
-	}
+	public void Focus(bool focused) => SendCall(new RpcCall { Focus = new FocusMessage { Guid = _guid, Focused = focused } });
 
-	public async Task Debug(Guid id)
-	{
-		await SendCall(new RpcCall() { Debug = new DebugMessage() { Guid = id.ToByteArray() } });
-	}
+	public void SelectResult(ulong controlId, IList<int>? selected) =>
+		SendCall(new RpcCall
+		{
+			SelectResult = new SelectResultMessage { Guid = _guid, ControlId = controlId, Selected = selected, Submitted = selected is not null }
+		});
 
-	public async Task RemoveOverlay(Guid id)
-	{
-		await SendCall(new RpcCall() { RemoveOverlay = new RemoveOverlayMessage() { Guid = id.ToByteArray() } });
-	}
-
-	public async Task MouseButton(MouseButtonMessage msg)
-	{
-		await SendCall(new RpcCall() { MouseButton = msg });
-	}
-
-	public async Task KeyEvent(Guid id, int msg, int wParam, int lParam)
-	{
-		await SendCall(new RpcCall() { KeyEvent = new KeyEventMessage() { Guid = id.ToByteArray(), Msg = msg, WParam = wParam, LParam = lParam } });
-	}
+	public void DialogResult(ulong controlId, bool confirmed, string? value) =>
+		SendCall(new RpcCall
+		{
+			DialogResult = new DialogResultMessage { Guid = _guid, ControlId = controlId, Confirmed = confirmed, Value = value }
+		});
 
 	protected override void HandleCall(RpcCall call)
 	{
 		switch (call)
 		{
-			case { SetCursor: not null }:
-				SetCursor?.Invoke(call.SetCursor);
-				break;
 			case { RendererReady: not null }:
 				RendererReady?.Invoke(call.RendererReady);
 				break;
-			case { UpdateTexture: not null }:
-				UpdateTexture?.Invoke(call.UpdateTexture);
+			case { FrameBuffer: not null }:
+				FrameBuffer?.Invoke(call.FrameBuffer);
+				break;
+			case { SetCursor: not null }:
+				SetCursor?.Invoke(call.SetCursor);
+				break;
+			case { ShowSelect: not null }:
+				ShowSelect?.Invoke(call.ShowSelect);
+				break;
+			case { ShowDialog: not null }:
+				ShowDialog?.Invoke(call.ShowDialog);
+				break;
+			case { HideControl: not null }:
+				HideControl?.Invoke(call.HideControl);
+				break;
+			case { DevTools: not null }:
+				DevTools?.Invoke(call.DevTools);
 				break;
 		}
 	}

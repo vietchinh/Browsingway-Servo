@@ -7,11 +7,12 @@ using System.Numerics;
 
 namespace Browsingway;
 
-internal class Overlay : IDisposable
+// The Servo renderer (one process per overlay, popups, dialogs, ...) lives in Overlay.Servo.cs.
+internal partial class Overlay : IDisposable
 {
 	private readonly InlayConfiguration _overlayConfig;
 
-	private readonly RenderProcess _renderProcess;
+	private RenderProcess? _renderProcess;
 	private bool _captureCursor;
 	private ImGuiMouseCursor _cursor;
 
@@ -20,24 +21,19 @@ internal class Overlay : IDisposable
 	private bool _resizing;
 	private Vector2 _size;
 	private bool _hasRenderError = false;
-	private SharedTextureHandler? _textureHandler;
+	private FrameSource? _textureHandler;
 	private Exception? _textureRenderException;
 	private bool _windowFocused;
 	private long _timeLastInCombat;
 	private ISharedImmediateTexture? _texErrorIcon;
 
-	public Overlay(RenderProcess renderProcess, InlayConfiguration overlayConfig, string pluginDir)
+	public Overlay(InlayConfiguration overlayConfig, string pluginDir, string pluginConfigDir)
 	{
-		_renderProcess = renderProcess;
-		// TODO: handle that the correct way
-		_renderProcess.Crashed += (_, _) =>
-		{
-			_size = Vector2.Zero;
-			_hasRenderError = true;
-		};
-
 		_overlayConfig = overlayConfig;
 		_texErrorIcon = Services.TextureProvider.GetFromFile(Path.Combine(pluginDir, "dead.png"));
+		_pluginDir = pluginDir;
+		_storageDir = Path.Combine(pluginConfigDir, "storage", overlayConfig.Guid.ToString("N"));
+		StartRenderer();
 	}
 
 	public Guid RenderGuid => _overlayConfig.Guid;
@@ -45,32 +41,33 @@ internal class Overlay : IDisposable
 	public void Dispose()
 	{
 		_textureHandler?.Dispose();
-		_ = _renderProcess.Rpc?.RemoveOverlay(RenderGuid);
+		StopRenderer();
 	}
 
 	public void Navigate(string newUrl)
 	{
-		_ = _renderProcess.Rpc?.Navigate(RenderGuid, newUrl);
+		if (RestartIfFailed()) { return; }
+		_renderProcess?.Rpc.Navigate(newUrl);
 	}
 
 	public void InjectUserCss(string css)
 	{
-		_ = _renderProcess.Rpc?.InjectUserCss(RenderGuid, css);
+		_renderProcess?.Rpc.InjectUserCss(css);
 	}
 
 	public void Zoom(float zoom)
 	{
-		_ = _renderProcess.Rpc?.Zoom(RenderGuid, zoom);
+		_renderProcess?.Rpc.Zoom(zoom);
 	}
 
 	public void Mute(bool mute)
 	{
-		_ = _renderProcess.Rpc?.Mute(RenderGuid, mute);
+		_renderProcess?.Rpc.Mute(mute);
 	}
 
 	public void Debug()
 	{
-		_ = _renderProcess.Rpc?.Debug(RenderGuid);
+		OpenDevTools();
 	}
 
 	public void SetCursor(Cursor cursor)
@@ -89,7 +86,7 @@ internal class Overlay : IDisposable
 
 		// Bail if we're not focused or we're typethrough
 		// TODO: Revisit the focus check for UI stuff, might not hold
-		if (!_windowFocused || _overlayConfig.TypeThrough) { return (false, 0); }
+		if (!_windowFocused || _overlayConfig.TypeThrough || _overlayConfig.ClickThrough) { return (false, 0); }
 
 		KeyEventType? eventType = msg switch
 		{
@@ -105,7 +102,7 @@ internal class Overlay : IDisposable
 		// If the event isn't something we're tracking, bail early with no capture
 		if (eventType == null) { return (false, 0); }
 
-		_ = _renderProcess.Rpc?.KeyEvent(RenderGuid, (int)msg, (int)wParam, (int)lParam);
+		_renderProcess?.Rpc.KeyEvent((int)msg, (int)wParam, (int)lParam);
 
 		// We've handled the input, signal. For these message types, `0` signals a capture.
 		return (true, 0);
@@ -113,13 +110,16 @@ internal class Overlay : IDisposable
 
 	public void Render()
 	{
+		ApplyRendererEvents();
 		if (_overlayConfig.Hidden || _overlayConfig.Disabled || HiddenByCombatFlags() ||
 		    (_overlayConfig.HideInPvP && Services.ClientState.IsPvP))
 		{
 			_mouseInWindow = false;
+			RenderHidden();
 			return;
 		}
 
+		UpdateVisibility(true);
 		ImGui.SetNextWindowSize(new Vector2(640, 480), ImGuiCond.FirstUseEver);
 		ImGui.Begin($"{_overlayConfig.Name}###{_overlayConfig.Guid}", GetWindowFlags());
 
@@ -152,13 +152,14 @@ internal class Overlay : IDisposable
 			ImGui.PushStyleVar(ImGuiStyleVar.Alpha, _overlayConfig.Opacity / 100f);
 			_textureHandler.Render();
 			ImGui.PopStyleVar();
+			RenderSelectPopup();
 		}
-		else
+		else if (_hasRenderError || _textureRenderException != null)
 		{
 			if (_texErrorIcon is not null)
 			{
 				float lineHeight = ImGui.GetTextLineHeight();
-				float size = float.Min(_size.X - lineHeight * 3, _size.Y - lineHeight * 3);
+				float size = float.Max(float.Min(_size.X - lineHeight * 3, _size.Y - lineHeight * 3), lineHeight);
 				ImGui.NewLine();
 				ImGuiHelpers.CenterCursorFor(size);
 				ImGui.Image(_texErrorIcon.GetWrapOrEmpty().Handle, new Vector2(size, size));
@@ -179,6 +180,7 @@ internal class Overlay : IDisposable
 		}
 
 		ImGui.End();
+		RenderDialog();
 	}
 
 	private ImGuiWindowFlags GetWindowFlags()
@@ -214,17 +216,18 @@ internal class Overlay : IDisposable
 		return flags;
 	}
 
-	public void SetTexture(IntPtr handle)
+	public void SetTexture(FrameBufferMessage msg)
 	{
 		_resizing = false;
 		_hasRenderError = false;
 
-		SharedTextureHandler? oldTextureHandler = _textureHandler;
+		FrameSource? oldTextureHandler = _textureHandler;
 		try
 		{
-			_textureHandler = new SharedTextureHandler(handle);
+			_textureHandler = new FrameSource(msg);
+			_textureRenderException = null;
 		}
-		catch (Exception e) { _textureRenderException = e; }
+		catch (Exception e) { _textureHandler = null; _textureRenderException = e; Services.PluginLog.Error(e, $"Could not open the frames of '{_overlayConfig.Name}'"); }
 
 		if (oldTextureHandler != null) { oldTextureHandler.Dispose(); }
 	}
@@ -256,8 +259,10 @@ internal class Overlay : IDisposable
 		float wheelY = io.MouseWheel;
 		if (down.HasFlag(MouseButton.Primary) || down.HasFlag(MouseButton.Secondary) || down.HasFlag(MouseButton.Tertiary))
 		{
-			_windowFocused = _mouseInWindow;
+			_windowFocused = _mouseInWindow && hovered;
 		}
+
+		UpdateFocus();
 
 		// If the cursor is outside the window, send a final mouse leave then noop
 		if (!hovered)
@@ -265,7 +270,7 @@ internal class Overlay : IDisposable
 			if (_mouseInWindow)
 			{
 				_mouseInWindow = false;
-				_ = _renderProcess.Rpc?.MouseButton(new MouseButtonMessage() {Guid = RenderGuid.ToByteArray(), X = (int)mousePos.X, Y = (int)mousePos.Y, Leaving = true});
+				_renderProcess.Rpc.MouseButton(new MouseButtonMessage() {Guid = RenderGuid.ToByteArray(), X = (int)mousePos.X, Y = (int)mousePos.Y, Leaving = true});
 			}
 
 			return;
@@ -288,8 +293,8 @@ internal class Overlay : IDisposable
 
 		if (io.KeyAlt) { modifier |= InputModifier.Alt; }
 
-		// TODO: Either this or the entire handler function should be asynchronous so we're not blocking the entire draw thread
-		_ = _renderProcess.Rpc?.MouseButton(new MouseButtonMessage()
+		// Messages are queued and written by a background task; this never blocks the draw thread.
+		_renderProcess.Rpc.MouseButton(new MouseButtonMessage()
 		{
 			Guid = RenderGuid.ToByteArray(),
 			X = mousePos.X,
@@ -310,25 +315,13 @@ internal class Overlay : IDisposable
 
 		if (_size == Vector2.Zero)
 		{
-			_ = _renderProcess.Rpc?.NewOverlay(new NewOverlayMessage()
-			{
-				Guid = RenderGuid.ToByteArray(),
-				Id = _overlayConfig.Name,
-				Url = _overlayConfig.Url,
-				Width = (int)currentSize.X,
-				Height = (int)currentSize.Y,
-				Zoom = _overlayConfig.Zoom,
-				Framerate = _overlayConfig.Framerate,
-				Muted = _overlayConfig.Muted,
-				CustomCss = _overlayConfig.CustomCss
-			});
+			SendNewOverlay(currentSize, true);
 		}
 		else
 		{
-			_ = _renderProcess.Rpc?.ResizeOverlay(RenderGuid, (int)currentSize.X, (int)currentSize.Y);
+			SendResize(currentSize);
 		}
 
-		_resizing = true;
 		_size = currentSize;
 	}
 
@@ -366,11 +359,13 @@ internal class Overlay : IDisposable
 			case Cursor.NResize:
 			case Cursor.SResize:
 			case Cursor.NsResize:
+			case Cursor.RowResize:
 				return ImGuiMouseCursor.ResizeNs;
 
 			case Cursor.EResize:
 			case Cursor.WResize:
 			case Cursor.EwResize:
+			case Cursor.ColResize:
 				return ImGuiMouseCursor.ResizeEw;
 
 			case Cursor.NeResize:
@@ -382,6 +377,14 @@ internal class Overlay : IDisposable
 			case Cursor.SeResize:
 			case Cursor.NwseResize:
 				return ImGuiMouseCursor.ResizeNwse;
+
+			case Cursor.Move:
+			case Cursor.AllScroll:
+				return ImGuiMouseCursor.ResizeAll;
+
+			case Cursor.NotAllowed:
+			case Cursor.NoDrop:
+				return ImGuiMouseCursor.NotAllowed;
 		}
 
 		return ImGuiMouseCursor.Arrow;

@@ -11,4 +11,14 @@ table RenderParams (fs_serializer) {
     IpcChannelName : string (required);
     KeepAliveHandleName : string (required);
     ParentPid : int;
+
+    // Added for Servo. One renderer process hosts exactly one overlay: its pipes are
+    // \\.\pipe\<IpcChannelName>-in (to the renderer) and -out (to the plugin). The Cef*,
+    // DalamudAssemblyDir and KeepAliveHandleName fields are sent empty.
+    // Overlay this process renders (16 bytes, System.Guid.ToByteArray() layout).
+    Guid : [ubyte] (required);
+    // Per-overlay profile directory (cookies, localStorage, HTTP cache).
+    StorageDir : string (required);
+    // Start the Servo devtools server (Firefox remote protocol) on 127.0.0.1.
+    DevTools : bool;
 }

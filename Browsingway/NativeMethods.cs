@@ -44,4 +44,16 @@ internal class NativeMethods
 
 	[DllImport("user32.dll")]
 	private static extern short GetKeyState(int nVirtKey);
+
+	/// <summary>Device pixels per CSS pixel for the game window (1.0 at 96 DPI).</summary>
+	public static float DpiScaleForWindow(IntPtr hWnd)
+	{
+		if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 14393))
+		{
+			return 1f;
+		}
+
+		uint dpi = TerraFX.Interop.Windows.Windows.GetDpiForWindow((TerraFX.Interop.Windows.HWND)hWnd);
+		return dpi > 0 ? dpi / 96f : 1f;
+	}
 }

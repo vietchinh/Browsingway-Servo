@@ -1,0 +1,6 @@
+<Project>
+	<PropertyGroup>
+		<!-- Lets `dotnet build` compile the net10.0-windows projects on Linux (NETSDK1100). -->
+		<EnableWindowsTargeting>true</EnableWindowsTargeting>
+	</PropertyGroup>
+</Project>

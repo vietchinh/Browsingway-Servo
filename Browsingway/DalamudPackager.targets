@@ -1,20 +1,53 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Project>
+	<!--
+	  Copies the renderer (built separately with cargo, see README) into $(OutputPath)renderer.
+	  Runs before IncrementalClean so the copies are recorded in FileWrites and `dotnet clean`
+	  removes them.
+	-->
+	<Target Name="CopyRenderer" AfterTargets="CopyFilesToOutputDirectory" BeforeTargets="IncrementalClean">
+		<PropertyGroup>
+			<_BwRendererFound>false</_BwRendererFound>
+			<_BwRendererFound Condition="Exists('$(BrowsingwayRendererDir)browsingway-renderer.exe')">true</_BwRendererFound>
+		</PropertyGroup>
+		<!-- No d3dcompiler_47.dll found and no Windows SDK to take it from: download it into redist. -->
+		<Exec Condition="$(_BwRendererFound) And !Exists('$(BrowsingwayD3DCompiler)') And '$(OS)' != 'Windows_NT'"
+		      Command="python3 &quot;$(MSBuildThisFileDirectory)../Browsingway.Renderer/tools/fetch-d3dcompiler.py&quot; --out &quot;$(BrowsingwayD3DCompiler)&quot;"
+		      ContinueOnError="true" />
+		<ItemGroup>
+			<_BwRendererFiles Include="$(BrowsingwayRendererDir)browsingway-renderer.exe" />
+			<!-- ANGLE, built by the mozangle crate inside cargo's build directory, or next to a prebuilt renderer. -->
+			<_BwAngle Include="$(BrowsingwayRendererDir)build/mozangle-*/out/libEGL.dll;$(BrowsingwayRendererDir)build/mozangle-*/out/libGLESv2.dll" />
+			<_BwAngle Include="$(BrowsingwayRendererDir)libEGL.dll;$(BrowsingwayRendererDir)libGLESv2.dll" Condition="Exists('$(BrowsingwayRendererDir)libEGL.dll')" />
+			<_BwRendererFiles Include="@(_BwAngle)" />
+			<!-- Microsoft's HLSL compiler, which ANGLE loads at runtime; shipped next to it as
+			     Chromium/CEF do. See BrowsingwayD3DCompiler. -->
+			<_BwRendererFiles Include="$(BrowsingwayD3DCompiler)" Condition="Exists('$(BrowsingwayD3DCompiler)')" />
+		</ItemGroup>
+
+		<Warning Condition="!$(_BwRendererFound)"
+		         Text="browsingway-renderer.exe not found in $(BrowsingwayRendererDir). Run `cargo build --release` in Browsingway.Renderer first (see README); the plugin is built without its renderer." />
+		<Warning Condition="$(_BwRendererFound) And '@(_BwAngle)' == ''"
+		         Text="ANGLE DLLs (libEGL.dll, libGLESv2.dll) not found under $(BrowsingwayRendererDir)build/mozangle-*/out." />
+		<Warning Condition="$(_BwRendererFound) And !Exists('$(BrowsingwayD3DCompiler)')"
+		         Text="d3dcompiler_47.dll not found (Windows SDK or Browsingway.Renderer/tools/fetch-d3dcompiler.py); the plugin is built without it." />
+
+		<Copy SourceFiles="@(_BwRendererFiles)" DestinationFolder="$(OutputPath)renderer" SkipUnchangedFiles="true" Condition="$(_BwRendererFound)">
+			<Output TaskParameter="DestinationFiles" ItemName="FileWrites" />
+		</Copy>
+	</Target>
+
 	<Target Name="PrepareOutput" AfterTargets="Build">
-		<RemoveDir Directories="$(OutputPath)\locales"/>
-		<Copy SourceFiles="$(OutputPath)\Browsingway.Common.dll" DestinationFolder="$(OutputPath)\renderer"/>
-		<Copy SourceFiles="$(OutputPath)\Browsingway.Common.pdb" DestinationFolder="$(OutputPath)\renderer"/>
-		<Copy SourceFiles="$(OutputPath)\SharedMemory.dll" DestinationFolder="$(OutputPath)\renderer"/>
-		<Copy SourceFiles="$(OutputPath)\FlatSharp.Runtime.dll" DestinationFolder="$(OutputPath)\renderer"/>
-		<Copy SourceFiles="$(OutputPath)\images\icon.png" DestinationFolder="$(OutputPath)"/>
-        <Copy SourceFiles="$(OutputPath)\images\dead.png" DestinationFolder="$(OutputPath)"/>
-		<Move SourceFiles="$(OutputPath)\Browsingway.Renderer.dll" DestinationFolder="$(OutputPath)\renderer"/>
-		<Move SourceFiles="$(OutputPath)\Browsingway.Renderer.exe" DestinationFolder="$(OutputPath)\renderer"/>
-		<Move SourceFiles="$(OutputPath)\Browsingway.Renderer.pdb" DestinationFolder="$(OutputPath)\renderer"/>
-		<Move SourceFiles="$(OutputPath)\Browsingway.Renderer.runtimeconfig.json" DestinationFolder="$(OutputPath)\renderer"/>
-		<Move SourceFiles="$(OutputPath)\CefSharp.OffScreen.dll" DestinationFolder="$(OutputPath)\renderer"/>
-		<Delete Files="$(OutputPath)\Browsingway.Renderer.deps.json"/>
-		<Delete Files="$(OutputPath)\Browsingway.Renderer.exe.bak"/>
+		<PropertyGroup>
+			<!-- Written by Browsingway.Renderer/tools/third-party-notices.sh. -->
+			<_BwNotices>$(MSBuildThisFileDirectory)../Browsingway.Renderer/target/THIRD_PARTY_NOTICES.md</_BwNotices>
+		</PropertyGroup>
+		<Copy SourceFiles="$(OutputPath)images\icon.png" DestinationFolder="$(OutputPath)"/>
+		<Copy SourceFiles="$(OutputPath)images\dead.png" DestinationFolder="$(OutputPath)"/>
+		<Copy SourceFiles="$(MSBuildThisFileDirectory)../LICENSE" DestinationFolder="$(OutputPath)"/>
+		<Copy SourceFiles="$(_BwNotices)" DestinationFolder="$(OutputPath)" Condition="Exists('$(_BwNotices)')"/>
+		<Warning Condition="!Exists('$(_BwNotices)') And '$(Configuration)' == 'Release'"
+		         Text="THIRD_PARTY_NOTICES.md not found: run Browsingway.Renderer/tools/third-party-notices.sh before packaging a release." />
 	</Target>
 	<Target Name="PackagePlugin" AfterTargets="PrepareOutput" Condition="'$(Configuration)' == 'Release'">
 		<DalamudPackager
