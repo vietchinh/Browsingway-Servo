@@ -669,6 +669,7 @@ dependencies = [
  "gleam",
  "glow",
  "log",
+ "mozangle",
  "surfman",
  "windows",
 ]

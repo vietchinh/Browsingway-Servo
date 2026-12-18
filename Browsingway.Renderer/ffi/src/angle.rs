@@ -8,7 +8,8 @@
 //! `ID3D11Device::OpenSharedResource` (zero copies).
 //!
 //! libEGL.dll/libGLESv2.dll are ANGLE built by the `mozangle` crate (Servo's `no-wgl`
-//! feature) and shipped next to the executable; they are loaded with `LoadLibraryW`.
+//! feature) and shipped next to the executable. EGL is called through mozangle's generated
+//! bindings, so the executable imports libEGL.dll (found in its own directory first).
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -73,11 +74,13 @@ impl RenderTarget {
 }
 
 mod imp {
-    use std::ffi::{CString, c_char, c_void};
-    use std::path::PathBuf;
+    use std::ffi::c_void;
+    use std::path::{Path, PathBuf};
     use std::rc::Rc;
     use std::sync::{Arc, OnceLock};
 
+    use mozangle::egl::ffi::types::{EGLConfig, EGLContext, EGLDisplay, EGLSurface, EGLint};
+    use mozangle::egl::ffi::{self as egl};
     use windows::Win32::Foundation::{HMODULE, LUID};
     use windows::Win32::Graphics::Direct3D::{
         D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0,
@@ -90,54 +93,24 @@ mod imp {
     };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1, IDXGIResource};
-    use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LoadLibraryExW};
-    use windows::core::{Interface, PCSTR, PCWSTR, w};
+    use windows::core::Interface;
 
-    type EGLDisplay = *mut c_void;
-    type EGLConfig = *mut c_void;
-    type EGLContext = *mut c_void;
-    type EGLSurface = *mut c_void;
-    type EGLBoolean = u32;
-
-    const EGL_NONE: i32 = 0x3038;
-    const EGL_ALPHA_SIZE: i32 = 0x3021;
-    const EGL_BLUE_SIZE: i32 = 0x3022;
-    const EGL_GREEN_SIZE: i32 = 0x3023;
-    const EGL_RED_SIZE: i32 = 0x3024;
-    const EGL_DEPTH_SIZE: i32 = 0x3025;
-    const EGL_STENCIL_SIZE: i32 = 0x3026;
-    const EGL_SURFACE_TYPE: i32 = 0x3033;
-    const EGL_PBUFFER_BIT: i32 = 0x0001;
-    const EGL_RENDERABLE_TYPE: i32 = 0x3040;
-    const EGL_OPENGL_ES3_BIT: i32 = 0x0040;
-    const EGL_CONTEXT_CLIENT_VERSION: i32 = 0x3098;
-    const EGL_OPENGL_ES_API: u32 = 0x30A0;
-    const EGL_PLATFORM_DEVICE_EXT: u32 = 0x313F;
-    const EGL_D3D11_DEVICE_ANGLE: i32 = 0x33A1;
-    const EGL_D3D_TEXTURE_ANGLE: u32 = 0x33A3;
-
-    /// The EGL entry points we use, resolved from ANGLE's libEGL.dll.
+    /// The EGL objects of the renderer's one device. They live for the rest of the process.
+    #[derive(Clone, Copy)]
     struct Egl {
         display: EGLDisplay,
         config: EGLConfig,
         context: EGLContext,
-        gles: HMODULE,
-        get_proc_address: unsafe extern "system" fn(*const c_char) -> *const c_void,
-        make_current: unsafe extern "system" fn(EGLDisplay, EGLSurface, EGLSurface, EGLContext) -> EGLBoolean,
-        create_pbuffer_from_client_buffer:
-            unsafe extern "system" fn(EGLDisplay, u32, *mut c_void, EGLConfig, *const i32) -> EGLSurface,
-        destroy_surface: unsafe extern "system" fn(EGLDisplay, EGLSurface) -> EGLBoolean,
-        get_error: unsafe extern "system" fn() -> i32,
     }
 
     pub struct Device {
-        egl: Rc<Egl>,
+        egl: Egl,
         device: ID3D11Device,
         adapter_name: String,
     }
 
     pub struct Target {
-        egl: Rc<Egl>,
+        display: EGLDisplay,
         surface: EGLSurface,
         // Keeps the texture alive for as long as the pbuffer (and the plugin's view) need it.
         _texture: ID3D11Texture2D,
@@ -148,15 +121,29 @@ mod imp {
         fn drop(&mut self) {
             // SAFETY: the surface was created on this display and is destroyed exactly once.
             unsafe {
-                (self.egl.destroy_surface)(self.egl.display, self.surface);
+                egl::DestroySurface(self.display, self.surface);
             }
         }
     }
 
-    fn lookup(module: HMODULE, name: &str) -> Option<*const c_void> {
-        let name = CString::new(name).ok()?;
-        // SAFETY: valid module handle and NUL-terminated name.
-        unsafe { GetProcAddress(module, PCSTR(name.as_ptr() as *const u8)).map(|f| f as *const c_void) }
+    /// An EGL extension function that mozangle has no binding for, resolved at run time.
+    ///
+    /// # Safety
+    /// `F` must be the function's exact `extern "system"` signature.
+    unsafe fn extension<F: Copy>(name: &str) -> Result<F, String> {
+        const { assert!(size_of::<F>() == size_of::<*const c_void>()) };
+        let function = mozangle::egl::get_proc_address(name);
+        if function.is_null() {
+            return Err(format!("libEGL.dll lacks {name}"));
+        }
+        // SAFETY: a non-null function pointer of the signature `F` (caller).
+        Ok(unsafe { std::mem::transmute_copy::<*const c_void, F>(&function) })
+    }
+
+    /// `what failed: <EGL error>`.
+    fn egl_failure(what: &str) -> String {
+        // SAFETY: no preconditions.
+        format!("{what} failed: 0x{:x}", unsafe { egl::GetError() })
     }
 
     /// Directory of ANGLE's persistent program cache (`EGL_ANDROID_blob_cache`), if any.
@@ -220,26 +207,11 @@ mod imp {
         .unwrap_or(0)
     }
 
-    macro_rules! egl_fn {
-        ($module:expr, $get_proc:expr, $name:literal) => {{
-            let ptr = lookup($module, $name)
-                .or_else(|| {
-                    let cname = CString::new($name).unwrap();
-                    // SAFETY: eglGetProcAddress accepts any NUL-terminated name.
-                    let p = unsafe { ($get_proc)(cname.as_ptr()) };
-                    (!p.is_null()).then_some(p)
-                })
-                .ok_or_else(|| format!("libEGL.dll lacks {}", $name))?;
-            // SAFETY: the signature at each call site matches the EGL specification.
-            unsafe { std::mem::transmute::<*const c_void, _>(ptr) }
-        }};
-    }
-
     impl Device {
         pub fn new(adapter_luid: Option<(i32, u32)>) -> Result<Self, String> {
             let (device, adapter_name) = create_d3d11_device(adapter_luid)?;
             let egl = create_egl(&device)?;
-            Ok(Self { egl: Rc::new(egl), device, adapter_name })
+            Ok(Self { egl, device, adapter_name })
         }
 
         pub fn adapter_name(&self) -> &str {
@@ -247,17 +219,11 @@ mod imp {
         }
 
         pub fn load_gl(&self) -> (Arc<glow::Context>, Rc<dyn gleam::gl::Gl>) {
-            let egl = self.egl.clone();
-            let loader = move |name: &str| -> *const c_void {
-                let Ok(cname) = CString::new(name) else { return std::ptr::null() };
-                // SAFETY: eglGetProcAddress accepts any NUL-terminated name.
-                let ptr = unsafe { (egl.get_proc_address)(cname.as_ptr()) };
-                if ptr.is_null() { lookup(egl.gles, name).unwrap_or(std::ptr::null()) } else { ptr }
-            };
+            // ANGLE's eglGetProcAddress returns core GLES functions too (EGL_KHR_get_all_proc_addresses).
             // SAFETY: the loader returns ANGLE's GLES entry points for the current context.
-            let glow = unsafe { glow::Context::from_loader_function(|name| loader(name)) };
+            let glow = unsafe { glow::Context::from_loader_function(mozangle::egl::get_proc_address) };
             // SAFETY: as above.
-            let gleam = unsafe { gleam::gl::GlesFns::load_with(|name| loader(name)) };
+            let gleam = unsafe { gleam::gl::GlesFns::load_with(mozangle::egl::get_proc_address) };
             (Arc::new(glow), gleam)
         }
 
@@ -265,28 +231,28 @@ mod imp {
             let texture = create_shared_texture(&self.device, width, height)?;
             let shared_handle = shared_handle(&texture)?;
 
-            let attribs = [EGL_NONE];
+            let attribs = [egl::NONE as EGLint];
             // SAFETY: the texture belongs to the device the display was created on; ANGLE
             // takes its own reference.
             let surface = unsafe {
-                (self.egl.create_pbuffer_from_client_buffer)(
+                egl::CreatePbufferFromClientBuffer(
                     self.egl.display,
-                    EGL_D3D_TEXTURE_ANGLE,
+                    egl::D3D_TEXTURE_ANGLE,
                     texture.as_raw(),
                     self.egl.config,
                     attribs.as_ptr(),
                 )
             };
             if surface.is_null() {
-                return Err(format!("eglCreatePbufferFromClientBuffer failed: 0x{:x}", self.egl_error()));
+                return Err(egl_failure("eglCreatePbufferFromClientBuffer"));
             }
-            Ok(Target { egl: self.egl.clone(), surface, _texture: texture, shared_handle })
+            Ok(Target { display: self.egl.display, surface, _texture: texture, shared_handle })
         }
 
         pub fn make_current(&self, draw: &Target, read: &Target) -> Result<(), String> {
             // SAFETY: both surfaces and the context belong to this display.
-            let ok = unsafe { (self.egl.make_current)(self.egl.display, draw.surface, read.surface, self.egl.context) };
-            if ok == 0 { Err(format!("eglMakeCurrent failed: 0x{:x}", self.egl_error())) } else { Ok(()) }
+            let ok = unsafe { egl::MakeCurrent(self.egl.display, draw.surface, read.surface, self.egl.context) };
+            if ok == egl::FALSE { Err(egl_failure("eglMakeCurrent")) } else { Ok(()) }
         }
 
         pub fn surfman(&self) -> Result<(surfman::Device, surfman::Context), String> {
@@ -304,11 +270,6 @@ mod imp {
             let context = unsafe { device.create_context_from_native_context(native) }
                 .map_err(|e| format!("surfman context: {e:?}"))?;
             Ok((device, context))
-        }
-
-        fn egl_error(&self) -> i32 {
-            // SAFETY: no preconditions.
-            unsafe { (self.egl.get_error)() }
         }
     }
 
@@ -387,17 +348,14 @@ mod imp {
 
     type BlobSet = extern "C" fn(*const c_void, isize, *const c_void, isize);
     type BlobGet = extern "C" fn(*const c_void, isize, *mut c_void, isize) -> isize;
+    type SetBlobCacheFuncs = unsafe extern "system" fn(EGLDisplay, BlobSet, BlobGet);
+    type CreateDeviceAngle = unsafe extern "system" fn(EGLint, *mut c_void, *const isize) -> *mut c_void;
 
     /// Lets ANGLE keep compiled programs on disk, so later starts skip HLSL compilation.
     /// Optional: without the extension or the directory, ANGLE simply compiles again.
-    fn register_blob_cache(
-        libegl: HMODULE,
-        get_proc_address: unsafe extern "system" fn(*const c_char) -> *const c_void,
-        display: EGLDisplay,
-        dir: &std::path::Path,
-    ) {
-        let set_funcs: Result<unsafe extern "system" fn(EGLDisplay, BlobSet, BlobGet), String> =
-            (|| Ok(egl_fn!(libegl, get_proc_address, "eglSetBlobCacheFuncsANDROID")))();
+    fn register_blob_cache(display: EGLDisplay, dir: &Path) {
+        // SAFETY: the signature of eglSetBlobCacheFuncsANDROID (EGL_ANDROID_blob_cache).
+        let set_funcs = unsafe { extension::<SetBlobCacheFuncs>("eglSetBlobCacheFuncsANDROID") };
         match (set_funcs, std::fs::create_dir_all(dir)) {
             // SAFETY: valid display; the callbacks live for the whole process.
             (Ok(set_funcs), Ok(())) => unsafe { set_funcs(display, blob_set, blob_get) },
@@ -406,90 +364,50 @@ mod imp {
         }
     }
 
-    /// Loads one of ANGLE's DLLs from the executable's directory, with its dependencies from
-    /// there or System32; never from the current directory or PATH (DLL preloading).
-    fn load_library(name: PCWSTR) -> Result<HMODULE, String> {
-        // SAFETY: a valid NUL-terminated name; ANGLE's DllMain has no preconditions.
-        unsafe { LoadLibraryExW(name, None, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) }
-            // SAFETY: `w!` literals are valid NUL-terminated strings.
-            .map_err(|e| format!("{}: {e}", unsafe { name.display() }))
-    }
-
-    /// The EGL objects (and the DLLs) live for the rest of the process: there is one device per
-    /// renderer process, so they are never torn down.
+    /// The EGL display, config and context on `device`. They live for the rest of the process:
+    /// there is one device per renderer process.
     fn create_egl(device: &ID3D11Device) -> Result<Egl, String> {
-        let libegl = load_library(w!("libEGL.dll"))?;
-        let gles = load_library(w!("libGLESv2.dll"))?;
-
-        let get_proc_address: unsafe extern "system" fn(*const c_char) -> *const c_void = {
-            let ptr = lookup(libegl, "eglGetProcAddress").ok_or("libEGL.dll lacks eglGetProcAddress")?;
-            // SAFETY: matches the EGL signature.
-            unsafe { std::mem::transmute::<*const c_void, _>(ptr) }
-        };
-        let create_device: unsafe extern "system" fn(i32, *mut c_void, *const isize) -> *mut c_void =
-            egl_fn!(libegl, get_proc_address, "eglCreateDeviceANGLE");
-        let get_platform_display: unsafe extern "system" fn(u32, *mut c_void, *const i32) -> EGLDisplay =
-            egl_fn!(libegl, get_proc_address, "eglGetPlatformDisplayEXT");
-        let initialize: unsafe extern "system" fn(EGLDisplay, *mut i32, *mut i32) -> EGLBoolean =
-            egl_fn!(libegl, get_proc_address, "eglInitialize");
-        let bind_api: unsafe extern "system" fn(u32) -> EGLBoolean = egl_fn!(libegl, get_proc_address, "eglBindAPI");
-        let choose_config: unsafe extern "system" fn(EGLDisplay, *const i32, *mut EGLConfig, i32, *mut i32) -> EGLBoolean =
-            egl_fn!(libegl, get_proc_address, "eglChooseConfig");
-        let create_context: unsafe extern "system" fn(EGLDisplay, EGLConfig, EGLContext, *const i32) -> EGLContext =
-            egl_fn!(libegl, get_proc_address, "eglCreateContext");
-        let get_error: unsafe extern "system" fn() -> i32 = egl_fn!(libegl, get_proc_address, "eglGetError");
-        let make_current = egl_fn!(libegl, get_proc_address, "eglMakeCurrent");
-        let create_pbuffer_from_client_buffer = egl_fn!(libegl, get_proc_address, "eglCreatePbufferFromClientBuffer");
-        let destroy_surface = egl_fn!(libegl, get_proc_address, "eglDestroySurface");
+        // SAFETY: the signature of eglCreateDeviceANGLE (EGL_ANGLE_device_creation).
+        let create_device = unsafe { extension::<CreateDeviceAngle>("eglCreateDeviceANGLE") }?;
 
         // SAFETY: EGL calls with valid arguments; failures are checked after each call.
         unsafe {
-            let egl_device = create_device(EGL_D3D11_DEVICE_ANGLE, device.as_raw(), std::ptr::null());
+            let egl_device = create_device(egl::D3D11_DEVICE_ANGLE as EGLint, device.as_raw(), std::ptr::null());
             if egl_device.is_null() {
-                return Err(format!("eglCreateDeviceANGLE failed: 0x{:x}", get_error()));
+                return Err(egl_failure("eglCreateDeviceANGLE"));
             }
-            let display = get_platform_display(EGL_PLATFORM_DEVICE_EXT, egl_device, std::ptr::null());
+            let display = egl::GetPlatformDisplayEXT(egl::PLATFORM_DEVICE_EXT, egl_device, std::ptr::null());
             let (mut major, mut minor) = (0, 0);
-            if display.is_null() || initialize(display, &mut major, &mut minor) == 0 {
-                return Err(format!("EGL display initialisation failed: 0x{:x}", get_error()));
+            if display.is_null() || egl::Initialize(display, &mut major, &mut minor) == egl::FALSE {
+                return Err(egl_failure("EGL display initialisation"));
             }
-            if bind_api(EGL_OPENGL_ES_API) == 0 {
-                return Err(format!("eglBindAPI(GLES) failed: 0x{:x}", get_error()));
+            if egl::BindAPI(egl::OPENGL_ES_API) == egl::FALSE {
+                return Err(egl_failure("eglBindAPI(GLES)"));
             }
             if let Some(dir) = SHADER_CACHE.get() {
-                register_blob_cache(libegl, get_proc_address, display, dir);
+                register_blob_cache(display, dir);
             }
 
             let config_attribs = [
-                EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
-                EGL_DEPTH_SIZE, 24, EGL_STENCIL_SIZE, 8,
-                EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
-                EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
-                EGL_NONE,
-            ];
-            let mut config = std::ptr::null_mut();
+                egl::RED_SIZE, 8, egl::GREEN_SIZE, 8, egl::BLUE_SIZE, 8, egl::ALPHA_SIZE, 8,
+                egl::DEPTH_SIZE, 24, egl::STENCIL_SIZE, 8,
+                egl::SURFACE_TYPE, egl::PBUFFER_BIT,
+                egl::RENDERABLE_TYPE, egl::OPENGL_ES3_BIT,
+                egl::NONE,
+            ]
+            .map(|value| value as EGLint);
+            let mut config = std::ptr::null();
             let mut count = 0;
-            if choose_config(display, config_attribs.as_ptr(), &mut config, 1, &mut count) == 0 || count == 0 {
-                return Err(format!("no suitable EGL config: 0x{:x}", get_error()));
+            if egl::ChooseConfig(display, config_attribs.as_ptr(), &mut config, 1, &mut count) == egl::FALSE || count == 0 {
+                return Err(egl_failure("eglChooseConfig"));
             }
-            let context_attribs = [EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE];
-            let context = create_context(display, config, std::ptr::null_mut(), context_attribs.as_ptr());
+            let context_attribs = [egl::CONTEXT_CLIENT_VERSION as EGLint, 3, egl::NONE as EGLint];
+            let context = egl::CreateContext(display, config, std::ptr::null(), context_attribs.as_ptr());
             if context.is_null() {
-                return Err(format!("eglCreateContext failed: 0x{:x}", get_error()));
+                return Err(egl_failure("eglCreateContext"));
             }
             log::info!("ANGLE EGL {major}.{minor} on D3D11 device ready");
-
-            Ok(Egl {
-                display,
-                config,
-                context,
-                gles,
-                get_proc_address,
-                make_current,
-                create_pbuffer_from_client_buffer,
-                destroy_surface,
-                get_error,
-            })
+            Ok(Egl { display, config, context })
         }
     }
 }

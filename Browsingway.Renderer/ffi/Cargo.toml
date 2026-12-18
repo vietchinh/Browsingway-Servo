@@ -15,6 +15,9 @@ log.workspace = true
 surfman = { version = "0.14", default-features = false, features = ["sm-angle-default"] }
 
 [target.'cfg(windows)'.dependencies]
+# ANGLE's EGL bindings, generated and linked by the crate that builds the ANGLE DLLs we ship
+# (same features as Servo's no-wgl build, so it is built once).
+mozangle = { version = "0.7", features = ["egl", "build_dlls"] }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Security",
