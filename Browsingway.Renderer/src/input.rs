@@ -106,8 +106,7 @@ impl KeyTranslator {
         let mut events = self.flush_pending();
 
         if let Some(named) = named_key(vk) {
-            self.held.insert(vk, (Key::Named(named), code));
-            events.push(self.event(KeyState::Down, Key::Named(named), code, repeat));
+            events.push(self.press(vk, Key::Named(named), code, repeat));
             return events;
         }
 
@@ -120,9 +119,7 @@ impl KeyTranslator {
             && !(ctrl && alt)
             && let Some(ch) = shortcut_char(vk, self.modifiers.contains(Modifiers::SHIFT))
         {
-            let key = Key::Character(ch.to_string());
-            self.held.insert(vk, (key.clone(), code));
-            events.push(self.event(KeyState::Down, key, code, repeat));
+            events.push(self.press(vk, Key::Character(ch.to_string()), code, repeat));
             return events;
         }
 
@@ -157,10 +154,7 @@ impl KeyTranslator {
         }
         let key = Key::Character(text);
         match self.pending_down.take() {
-            Some((vk, code, repeat)) => {
-                self.held.insert(vk, (key.clone(), code));
-                vec![self.event(KeyState::Down, key, code, repeat)]
-            }
+            Some((vk, code, repeat)) => vec![self.press(vk, key, code, repeat)],
             // A character without a key (IME, dead key sequences, injected input).
             None => vec![
                 self.event(KeyState::Down, key.clone(), Code::Unidentified, false),
@@ -173,17 +167,21 @@ impl KeyTranslator {
     /// remember it as held, so its WM_KEYUP reports the matching keyup.
     fn flush_pending(&mut self) -> Vec<KeyboardEvent> {
         let Some((vk, code, repeat)) = self.pending_down.take() else { return Vec::new() };
-        let key = Key::Named(NamedKey::Unidentified);
+        vec![self.press(vk, Key::Named(NamedKey::Unidentified), code, repeat)]
+    }
+
+    /// A keydown, remembered so the key's WM_KEYUP reports the same key.
+    fn press(&mut self, vk: u32, key: Key, code: Code, repeat: bool) -> KeyboardEvent {
         self.held.insert(vk, (key.clone(), code));
-        vec![self.event(KeyState::Down, key, code, repeat)]
+        self.event(KeyState::Down, key, code, repeat)
     }
 
     fn update_modifiers(&mut self, vk: u32, down: bool) {
-        let flag = match vk {
-            0x10 | 0xA0 | 0xA1 => Modifiers::SHIFT,
-            0x11 | 0xA2 | 0xA3 => Modifiers::CONTROL,
-            0x12 | 0xA4 | 0xA5 => Modifiers::ALT,
-            0x5B | 0x5C => Modifiers::META,
+        let flag = match named_key(vk) {
+            Some(NamedKey::Shift) => Modifiers::SHIFT,
+            Some(NamedKey::Control) => Modifiers::CONTROL,
+            Some(NamedKey::Alt) => Modifiers::ALT,
+            Some(NamedKey::Meta) => Modifiers::META,
             _ => return,
         };
         self.modifiers.set(flag, down);

@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+bw-protocol = { path = "../protocol" }
 glow.workspace = true
 gleam.workspace = true
 log.workspace = true

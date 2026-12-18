@@ -16,13 +16,16 @@ use std::time::{Duration, Instant};
 use bw_ffi::angle::{AngleDevice, RenderTarget};
 use bw_ffi::shm::SharedMemory;
 
-use bw_protocol::{FRAME_CHANNEL_HEADER_SIZE, FRAME_CHANNEL_MAGIC, FRAME_FRESH, FRAME_SLOTS, FrameBufferMessage, Guid};
+use bw_protocol::{
+    FRAME_CHANNEL_MAGIC, FRAME_FRESH, FRAME_SLOT_MASK, FRAME_SLOTS, FRAME_WORD_MAGIC, FRAME_WORD_READY, FRAME_WORD_SLOTS,
+    FrameBufferMessage, Guid, RpcCall,
+};
 use dpi::PhysicalSize;
 use gleam::gl::{self, Gl};
 use servo::{DeviceIntRect, RefreshDriver, RenderingContext, RgbaImage};
 
-// The plugin maps FRAME_CHANNEL_HEADER_SIZE bytes; bw-ffi maps exactly that.
-const _: () = assert!(FRAME_CHANNEL_HEADER_SIZE == bw_ffi::shm::HEADER_BYTES);
+use crate::ipc::Outbox;
+
 
 /// Shared-memory triple buffer, the renderer ("producer") side. Slots are texture indices.
 pub struct FrameChannel {
@@ -37,9 +40,9 @@ impl FrameChannel {
     pub fn create(name: &str) -> io::Result<Self> {
         let shm = SharedMemory::create(name)?;
         let words = shm.words();
-        words[2].store(FRAME_SLOTS as u32, Ordering::Relaxed);
-        words[1].store(1, Ordering::Relaxed); // slot 1 is "ready" but not fresh
-        words[0].store(FRAME_CHANNEL_MAGIC, Ordering::Release);
+        words[FRAME_WORD_SLOTS].store(FRAME_SLOTS as u32, Ordering::Relaxed);
+        words[FRAME_WORD_READY].store(1, Ordering::Relaxed); // slot 1 is "ready" but not fresh
+        words[FRAME_WORD_MAGIC].store(FRAME_CHANNEL_MAGIC, Ordering::Release);
         Ok(Self { shm, back: 0, published: None })
     }
 
@@ -54,9 +57,9 @@ impl FrameChannel {
     /// Hands the back slot to the plugin and takes over whichever slot it returned.
     pub fn publish(&mut self) {
         let words = self.shm.words();
-        let returned = words[1].swap(self.back as u32 | FRAME_FRESH, Ordering::AcqRel);
+        let returned = words[FRAME_WORD_READY].swap(self.back as u32 | FRAME_FRESH, Ordering::AcqRel);
         self.published = Some(self.back);
-        self.back = (returned & 0xFF) as usize % FRAME_SLOTS;
+        self.back = (returned & FRAME_SLOT_MASK) as usize % FRAME_SLOTS;
     }
 
     pub fn published(&self) -> Option<usize> {
@@ -73,13 +76,11 @@ pub struct FrameClock {
 
 impl FrameClock {
     pub fn new(framerate: i32) -> Rc<Self> {
-        let clock = Rc::new(Self {
-            interval: Cell::new(Duration::from_secs(1)),
+        Rc::new(Self {
+            interval: Cell::new(frame_interval(framerate)),
             last_tick: Cell::new(Instant::now()),
             waiting: RefCell::default(),
-        });
-        clock.set_framerate(framerate);
-        clock
+        })
     }
 
     pub fn set_framerate(&self, framerate: i32) {
@@ -126,8 +127,8 @@ pub struct FrameContext {
     clock: Rc<FrameClock>,
     channel: RefCell<FrameChannel>,
     generation: Cell<u32>,
-    /// FrameBuffer message for a channel the plugin has not been told about yet.
-    announcement: RefCell<Option<FrameBufferMessage>>,
+    /// Where every new channel is announced (a FrameBuffer message).
+    outbox: Outbox,
     /// Bumped on every present, used to invalidate hit-test caches.
     frames: Cell<u64>,
     webgl: Option<WebGl>,
@@ -179,7 +180,13 @@ impl WebGl {
 }
 
 impl FrameContext {
-    pub fn new(guid: Guid, device: &Rc<AngleDevice>, size: PhysicalSize<u32>, clock: Rc<FrameClock>) -> Result<Rc<Self>, String> {
+    pub fn new(
+        guid: Guid,
+        device: &Rc<AngleDevice>,
+        size: PhysicalSize<u32>,
+        clock: Rc<FrameClock>,
+        outbox: Outbox,
+    ) -> Result<Rc<Self>, String> {
         let size = clamp_size(size);
         let targets = create_targets(device, size)?;
         device.make_current(&targets[0], &targets[0])?;
@@ -196,17 +203,12 @@ impl FrameContext {
             clock,
             channel: RefCell::new(channel),
             generation: Cell::new(generation),
-            announcement: RefCell::default(),
+            outbox,
             frames: Cell::new(0),
             webgl: WebGl::new(device),
         });
         context.announce();
         Ok(context)
-    }
-
-    /// The FrameBuffer message for a new channel, once per channel.
-    pub fn take_announcement(&self) -> Option<FrameBufferMessage> {
-        self.announcement.borrow_mut().take()
     }
 
     pub fn frames_presented(&self) -> u64 {
@@ -219,34 +221,39 @@ impl FrameContext {
         if x >= size.width || y >= size.height {
             return None;
         }
-        // Read one pixel of the last presented texture (the EGL read surface).
-        let channel = self.channel.borrow();
-        let targets = self.targets.borrow();
-        let published = channel.published()?;
-        self.device.make_current(&targets[channel.back()], &targets[published]).ok()?;
+        // Read one pixel of the last presented texture.
+        let published = self.channel.borrow().published()?;
+        self.bind(Some(published)).ok()?;
         self.gleam.bind_framebuffer(gl::FRAMEBUFFER, 0);
         let pixel = self.gleam.read_pixels(x as i32, (size.height - 1 - y) as i32, 1, 1, gl::RGBA, gl::UNSIGNED_BYTE);
         pixel.get(3).copied()
     }
 
+    /// Tells the plugin about the current channel and its textures.
     fn announce(&self) {
         let size = self.size.get();
-        *self.announcement.borrow_mut() = Some(FrameBufferMessage {
+        let message = FrameBufferMessage {
             guid: self.guid.to_vec(),
             channel: self.channel.borrow().name().to_owned(),
             width: size.width as i32,
             height: size.height as i32,
             texture_handles: self.targets.borrow().iter().map(RenderTarget::shared_handle).collect(),
             flip_y: true,
-        });
+        };
+        self.outbox.send(RpcCall { frame_buffer: Some(Box::new(message)), ..Default::default() });
     }
 
-    /// Draws into the back slot; reads (for hit testing) from the last published one.
-    fn bind_targets(&self) -> Result<(), surfman::Error> {
+    /// Makes the context current, drawing into the back slot and reading (glReadPixels) from
+    /// slot `read` (default: the back slot).
+    fn bind(&self, read: Option<usize>) -> Result<(), String> {
         let targets = self.targets.borrow();
-        let channel = self.channel.borrow();
-        let (draw, read) = (channel.back(), channel.published().unwrap_or(channel.back()));
-        self.device.make_current(&targets[draw], &targets[read]).map_err(|error| {
+        let back = self.channel.borrow().back();
+        self.device.make_current(&targets[back], &targets[read.unwrap_or(back)])
+    }
+
+    /// The binding between frames: draws into the back slot, reads (hit testing) the last published one.
+    fn bind_targets(&self) -> Result<(), surfman::Error> {
+        self.bind(self.channel.borrow().published()).map_err(|error| {
             log::error!("{error}");
             surfman::Error::Failed
         })
@@ -280,11 +287,7 @@ impl RenderingContext for FrameContext {
     fn read_to_image(&self, rect: DeviceIntRect) -> Option<RgbaImage> {
         // The trait reads the frame just rendered and not yet presented: the back texture
         // (bind_targets reads from the last *published* one, for hit testing).
-        {
-            let targets = self.targets.borrow();
-            let back = &targets[self.channel.borrow().back()];
-            self.device.make_current(back, back).ok()?;
-        }
+        self.bind(None).ok()?;
         self.gleam.bind_framebuffer(gl::FRAMEBUFFER, 0);
         let height = self.size.get().height as i32;
         let (w, h) = (rect.width(), rect.height());
@@ -368,18 +371,18 @@ mod tests {
         let name = format!("bw-frame-test-{}", std::process::id()); // kernel object names have no backslashes
         let mut producer = FrameChannel::create(&name).unwrap();
         let consumer = SharedMemory::open(&name).unwrap();
-        assert_eq!(consumer.words()[0].load(Ordering::Acquire), FRAME_CHANNEL_MAGIC);
+        assert_eq!(consumer.words()[FRAME_WORD_MAGIC].load(Ordering::Acquire), FRAME_CHANNEL_MAGIC);
         let mut front = 2;
-        assert!(!bw_testing::take_fresh_slot(&consumer.words()[1], &mut front));
+        assert!(!bw_testing::take_fresh_slot(&consumer.words()[FRAME_WORD_READY], &mut front));
         for frame in 0..50 {
             assert_ne!(producer.back(), front, "producer must never draw into the displayed slot");
             let drawn = producer.back();
             producer.publish();
             if frame % 3 != 0 {
-                assert!(bw_testing::take_fresh_slot(&consumer.words()[1], &mut front));
+                assert!(bw_testing::take_fresh_slot(&consumer.words()[FRAME_WORD_READY], &mut front));
                 assert_eq!(front, drawn, "consumer sees the latest frame");
             }
-            let mut slots = [producer.back(), front, (consumer.words()[1].load(Ordering::Acquire) & 0xFF) as usize];
+            let mut slots = [producer.back(), front, (consumer.words()[FRAME_WORD_READY].load(Ordering::Acquire) & FRAME_SLOT_MASK) as usize];
             slots.sort();
             assert_eq!(slots, [0, 1, 2]);
         }

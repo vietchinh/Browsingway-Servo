@@ -13,9 +13,9 @@ namespace Browsingway.Common;
 /// <summary>
 /// Plugin side of the renderer connection: two byte-mode named pipes (one per direction),
 /// each carrying length-prefixed (u32 little-endian) FlatBuffers of <see cref="RpcCall"/>.
-/// The plugin owns the pipe servers; the renderer opens them as plain files. When the
-/// renderer exits, the read loop ends and <see cref="Disconnected"/> fires; when the game
-/// exits, the renderer sees a broken pipe and exits too.
+/// The plugin owns the pipe servers; the renderer opens them as plain files. When the game
+/// exits, the renderer sees a broken pipe and exits too (renderer exits are watched through
+/// the process, see RenderProcess).
 /// </summary>
 public class IpcBase : IDisposable
 {
@@ -26,9 +26,6 @@ public class IpcBase : IDisposable
 	private readonly Channel<byte[]> _outgoing = Channel.CreateUnbounded<byte[]>(new UnboundedChannelOptions { SingleReader = true });
 	private readonly CancellationTokenSource _cancel = new();
 	private int _disposed;
-
-	/// <summary>The renderer closed its end (it exited or crashed). Raised on a thread-pool thread.</summary>
-	public event Action? Disconnected;
 
 	protected IpcBase(string name)
 	{
@@ -99,11 +96,6 @@ public class IpcBase : IDisposable
 		catch (EndOfStreamException) { }
 		catch (IOException) { }
 		catch (InvalidDataException) { }
-
-		if (Volatile.Read(ref _disposed) == 0)
-		{
-			Disconnected?.Invoke();
-		}
 	}
 
 	public void Dispose()

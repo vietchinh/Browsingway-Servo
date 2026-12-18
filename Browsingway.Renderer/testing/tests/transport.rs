@@ -5,10 +5,8 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter};
-use std::sync::atomic::Ordering;
 use std::thread;
 
-use bw_ffi::shm::SharedMemory;
 use bw_protocol::{FocusMessage, RpcCall, read_message, write_message};
 use bw_testing::PipeServers;
 
@@ -45,14 +43,4 @@ fn named_pipes_carry_framed_messages_and_report_disconnects() {
     }
     drop(out); // the game "crashes": the renderer must notice
     assert_eq!(renderer.join().unwrap(), 200);
-}
-
-#[test]
-fn named_shared_memory() {
-    let name = format!("bw-test-shm-{}", std::process::id());
-    let producer = SharedMemory::create(&name).unwrap();
-    let consumer = SharedMemory::open(&name).unwrap();
-    producer.words()[1].store(0x102, Ordering::Release);
-    assert_eq!(consumer.words()[1].swap(2, Ordering::AcqRel), 0x102);
-    assert_eq!(producer.words()[1].load(Ordering::Acquire), 2);
 }

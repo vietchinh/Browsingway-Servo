@@ -16,6 +16,7 @@ use base64::Engine;
 use bw_ffi::shm::SharedMemory;
 use bw_protocol::*;
 use bw_testing::{PipeServers, SharedTextureReader, take_fresh_slot};
+use windows::Win32::UI::WindowsAndMessaging::{WM_CHAR, WM_KEYDOWN, WM_KEYUP};
 
 #[path = "pgo/server.rs"]
 mod pgo_server;
@@ -54,13 +55,13 @@ impl Channel {
         assert!(msg.flip_y);
         assert_eq!(msg.texture_handles.len(), FRAME_SLOTS);
         let shm = SharedMemory::open(&msg.channel).unwrap();
-        assert_eq!(shm.words()[0].load(Ordering::Acquire), FRAME_CHANNEL_MAGIC);
+        assert_eq!(shm.words()[FRAME_WORD_MAGIC].load(Ordering::Acquire), FRAME_CHANNEL_MAGIC);
         let reader = SharedTextureReader::new().expect("D3D11 device for reading frames");
         Channel { shm, textures: msg.texture_handles.clone(), reader, front: 2, received: 0 }
     }
 
     fn try_consume(&mut self) -> bool {
-        let fresh = take_fresh_slot(&self.shm.words()[1], &mut self.front);
+        let fresh = take_fresh_slot(&self.shm.words()[FRAME_WORD_READY], &mut self.front);
         self.received += usize::from(fresh);
         fresh
     }
@@ -77,16 +78,9 @@ struct Plugin {
     messages: Receiver<RpcCall>,
     channel: Option<Channel>,
     cursor: Option<Cursor>,
-    _dir: TempDir,
+    _dir: tempfile::TempDir,
 }
 
-struct TempDir(PathBuf);
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 /// The renderer to test. It needs its DLLs (ANGLE, d3dcompiler) next to it, which only the
 /// plugin's build output has, so there is no default: a missing variable would only time out.
@@ -117,9 +111,8 @@ impl Plugin {
     }
 
     fn start_with(storage: Option<&Path>, dev_tools: bool) -> Plugin {
-        let dir = std::env::temp_dir().join(format!("bw-e2e-{}-{}", std::process::id(), rand_suffix()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let servers = PipeServers::create(&format!("e2e-{}-{}", std::process::id(), rand_suffix())).unwrap();
+        let dir = tempfile::Builder::new().prefix("bw-e2e-").tempdir().unwrap();
+        let servers = PipeServers::create(&format!("e2e-{}-{}", std::process::id(), fastrand::u64(..))).unwrap();
         let params = RenderParams {
             cef_assembly_dir: String::new(),
             cef_cache_dir: String::new(),
@@ -130,7 +123,7 @@ impl Plugin {
             keep_alive_handle_name: String::new(),
             parent_pid: std::process::id() as i32,
             guid: GUID.to_vec(),
-            storage_dir: storage.map_or_else(|| dir.join("storage"), Path::to_path_buf).display().to_string(),
+            storage_dir: storage.map_or_else(|| dir.path().join("storage"), Path::to_path_buf).display().to_string(),
             dev_tools,
         };
         let arg = base64::engine::general_purpose::STANDARD.encode(params.to_bytes());
@@ -149,7 +142,7 @@ impl Plugin {
                 }
             }
         });
-        Plugin { child, writer, messages, channel: None, cursor: None, _dir: TempDir(dir) }
+        Plugin { child, writer, messages, channel: None, cursor: None, _dir: dir }
     }
 
     fn send(&mut self, call: RpcCall) {
@@ -239,27 +232,44 @@ impl Plugin {
 
     fn click(&mut self, x: f32, y: f32) {
         self.mouse(x, y, 0, 0);
-        self.mouse(x, y, MouseButton::Primary as u32, 0);
-        self.mouse(x, y, 0, MouseButton::Primary as u32);
+        self.mouse(x, y, mouse_mask::PRIMARY, 0);
+        self.mouse(x, y, 0, mouse_mask::PRIMARY);
     }
 
-    fn key(&mut self, msg: i32, wparam: i32, scancode: i32) {
-        let lparam = 1 | (scancode << 16) | if msg == 0x101 { 3 << 30 } else { 0 };
+    fn key(&mut self, msg: u32, wparam: i32, scancode: i32) {
+        let lparam = 1 | (scancode << 16) | if msg == WM_KEYUP { 3 << 30 } else { 0 };
         self.send(RpcCall {
-            key_event: Some(Box::new(KeyEventMessage { guid: GUID.to_vec(), msg, w_param: wparam, l_param: lparam })),
+            key_event: Some(Box::new(KeyEventMessage { guid: GUID.to_vec(), msg: msg as i32, w_param: wparam, l_param: lparam })),
             ..Default::default()
         });
     }
 
     fn press_named(&mut self, vk: i32, scancode: i32) {
-        self.key(0x100, vk, scancode);
-        self.key(0x101, vk, scancode);
+        self.key(WM_KEYDOWN, vk, scancode);
+        self.key(WM_KEYUP, vk, scancode);
     }
 
     fn type_char(&mut self, vk: i32, scancode: i32, ch: char) {
-        self.key(0x100, vk, scancode);
-        self.key(0x102, ch as i32, scancode);
-        self.key(0x101, vk, scancode);
+        self.key(WM_KEYDOWN, vk, scancode);
+        self.key(WM_CHAR, ch as i32, scancode);
+        self.key(WM_KEYUP, vk, scancode);
+    }
+
+    fn remove_overlay(&mut self) {
+        self.send(RpcCall { remove_overlay: Some(Box::new(RemoveOverlayMessage { guid: GUID.to_vec() })), ..Default::default() });
+    }
+
+    /// Waits for the renderer process to exit, reading its messages meanwhile.
+    fn wait_for_exit(&mut self, timeout: Duration, what: &str) -> std::process::ExitStatus {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "{what}");
+            self.drain();
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// Number of fresh frames published within `duration`.
@@ -298,10 +308,6 @@ impl Drop for Plugin {
     fn drop(&mut self) {
         let _ = self.child.kill();
     }
-}
-
-fn rand_suffix() -> u128 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
 }
 
 /// tests/e2e.html, served over HTTP (a file:// URL would need a platform-specific path).
@@ -481,16 +487,9 @@ fn renderer_end_to_end() {
     });
     plugin.wait_for_frame("navigated", |f| close(f.rgba(300, 200), GREEN));
     eprintln!("[e2e] navigate ok");
-    plugin.send(RpcCall { remove_overlay: Some(Box::new(RemoveOverlayMessage { guid: GUID.to_vec() })), ..Default::default() });
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Some(status) = plugin.child.try_wait().unwrap() {
-            assert!(status.success(), "renderer exited with {status}");
-            break;
-        }
-        assert!(Instant::now() < deadline, "renderer did not exit after RemoveOverlay");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    plugin.remove_overlay();
+    let status = plugin.wait_for_exit(Duration::from_secs(20), "renderer did not exit after RemoveOverlay");
+    assert!(status.success(), "renderer exited with {status}");
     eprintln!("[e2e] clean shutdown ok");
 }
 
@@ -502,29 +501,16 @@ fn renderer_exits_when_the_plugin_disappears() {
     plugin.wait_for("FrameBuffer", |c| c.frame_buffer.as_ref().map(|_| ()));
     // Closing our pipe ends is what happens when the game process dies.
     plugin.writer = None;
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while plugin.child.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline, "renderer outlived the plugin");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    plugin.wait_for_exit(Duration::from_secs(20), "renderer outlived the plugin");
 }
 
 /// Serves `body` for every request on 127.0.0.1 (localStorage needs a real origin;
 /// file:// documents have an opaque origin in Servo).
+/// Serves `body` as an HTML page on a free local port; returns its URL.
 fn serve(body: &'static str) -> String {
-    use std::io::{Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    std::thread::spawn(move || {
-        for mut stream in listener.incoming().flatten() {
-            let mut request = [0u8; 4096];
-            let _ = stream.read(&mut request);
-            let _ = write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-        }
+    let address = pgo_server::listen(move |stream| {
+        let _ = pgo_server::read_request_path(&stream);
+        pgo_server::respond(&stream, "200 OK", "text/html", body.as_bytes());
     });
     format!("http://{address}/")
 }
@@ -576,23 +562,19 @@ fn per_overlay_storage_is_isolated_and_persistent() {
          document.getElementById('c').style.background = color(document.cookie.includes('k=v'));\
          document.cookie = 'k=v; max-age=86400; path=/';</script></body>",
     );
-    let storage_dir = std::env::temp_dir().join(format!("bw-e2e-profile-{}-{}", std::process::id(), rand_suffix()));
+    let profiles = tempfile::Builder::new().prefix("bw-e2e-profile-").tempdir().unwrap();
+    let storage_dir = profiles.path();
     let run = |dir: &Path, expected: [u8; 4]| {
         let mut plugin = Plugin::start_with(Some(dir), false);
         plugin.wait_for("RendererReady", |c| c.renderer_ready.as_ref().map(|_| ()));
         plugin.new_overlay(&url, 100, 64, 30);
         plugin.wait_for_frame("storage and cookie markers", |f| close(f.rgba(10, 10), expected) && close(f.rgba(60, 10), expected));
-        plugin.send(RpcCall { remove_overlay: Some(Box::new(RemoveOverlayMessage { guid: GUID.to_vec() })), ..Default::default() });
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while plugin.child.try_wait().unwrap().is_none() {
-            assert!(Instant::now() < deadline, "renderer did not exit");
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        plugin.remove_overlay();
+        plugin.wait_for_exit(Duration::from_secs(20), "renderer did not exit");
     };
     run(&storage_dir.join("a"), RED); // first visit
     run(&storage_dir.join("a"), GREEN); // persisted across restarts
     run(&storage_dir.join("b"), RED); // isolated from overlay "a"
-    let _ = std::fs::remove_dir_all(&storage_dir);
 }
 
 #[test]
@@ -633,11 +615,6 @@ fn pgo_training() {
         }
         std::thread::sleep(Duration::from_millis(16));
     }
-    plugin.send(RpcCall { remove_overlay: Some(Box::new(RemoveOverlayMessage { guid: GUID.to_vec() })), ..Default::default() });
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while plugin.child.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline, "the renderer did not exit");
-        plugin.drain();
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    plugin.remove_overlay();
+    plugin.wait_for_exit(Duration::from_secs(30), "the renderer did not exit");
 }

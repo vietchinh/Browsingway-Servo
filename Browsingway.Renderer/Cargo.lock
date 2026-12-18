@@ -665,6 +665,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 name = "bw-ffi"
 version = "1.8.0"
 dependencies = [
+ "bw-protocol",
  "gleam",
  "glow",
  "log",
@@ -680,6 +681,7 @@ dependencies = [
  "planus-codegen",
  "planus-translation",
  "serde",
+ "uuid 1.29.3",
 ]
 
 [[package]]
@@ -689,9 +691,11 @@ dependencies = [
  "base64 0.22.1",
  "bw-ffi",
  "bw-protocol",
+ "fastrand",
  "interprocess",
  "png",
  "serde_json",
+ "tempfile",
  "tungstenite",
  "windows",
 ]

@@ -311,7 +311,7 @@ internal partial class Overlay : IDisposable
 	private void HandleWindowSize()
 	{
 		Vector2 currentSize = ImGui.GetWindowContentRegionMax() - ImGui.GetWindowContentRegionMin();
-		if (currentSize == _size || ResizePending()) { return; }
+		if (currentSize == _size || _resizing) { return; }
 
 		if (_size == Vector2.Zero)
 		{

@@ -7,8 +7,7 @@
 use std::io;
 use std::sync::atomic::AtomicU32;
 
-/// Size of every mapping: 16 atomic words.
-pub const HEADER_BYTES: usize = 64;
+use bw_protocol::FRAME_CHANNEL_HEADER_SIZE as HEADER_BYTES;
 
 pub struct SharedMemory {
     name: String,

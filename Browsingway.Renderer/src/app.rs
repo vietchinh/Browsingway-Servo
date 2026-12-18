@@ -142,8 +142,18 @@ struct Overlay {
     /// Mouse position over the overlay, in overlay pixels.
     mouse: Option<(f32, f32)>,
     reported_cursor: Option<BwCursor>,
-    /// (position, frame) the transparency below the mouse was last computed for.
-    hit_test: Option<((u32, u32), u64, bool)>,
+    /// Whether the pixel below the mouse is transparent, cached per position and frame.
+    hit_test: Option<HitTest>,
+    /// The latest size the plugin asked for; applied once per loop iteration, so a window being
+    /// dragged larger resizes the textures once per frame instead of once per message.
+    pending_size: Option<PhysicalSize<u32>>,
+}
+
+#[derive(Clone, Copy)]
+struct HitTest {
+    position: (u32, u32),
+    frame: u64,
+    transparent: bool,
 }
 
 impl Overlay {
@@ -161,13 +171,52 @@ impl Overlay {
     }
 
     fn apply_css(&self) {
-        let css = serde_json::to_string(&self.css).unwrap_or_else(|_| "\"\"".into());
+        let css = js_string(&self.css);
         let script = format!(
             "(() => {{ let s = document.getElementById('browsingway-user-css'); \
              if (!s) {{ s = document.createElement('style'); s.id = 'browsingway-user-css'; \
              (document.head || document.documentElement).append(s); }} s.textContent = {css}; }})()"
         );
         self.webview.evaluate_javascript(script, |_| {});
+    }
+
+    fn navigate(&self, text: &str) {
+        let url = parse_url(text);
+        if self.webview.url().as_ref() == Some(&url) {
+            self.webview.reload();
+        } else {
+            self.webview.load(url);
+        }
+    }
+
+    fn apply_pending_resize(&mut self) {
+        if let Some(size) = self.pending_size.take() {
+            self.webview.resize(size);
+            self.needs_paint = true;
+            self.hit_test = None;
+        }
+    }
+
+    fn set_visible(&mut self, visible: bool) {
+        if visible == self.visible {
+            return;
+        }
+        self.visible = visible;
+        if visible {
+            self.webview.show();
+            self.needs_paint = true;
+        } else {
+            self.webview.hide();
+        }
+    }
+
+    fn set_focused(&mut self, focused: bool) {
+        self.webview.set_focused(focused);
+        if !focused {
+            // Keys released while the game has focus never reach the renderer: start over, so
+            // Ctrl/Alt are not still "down" next time.
+            self.keys = KeyTranslator::default();
+        }
     }
 }
 
@@ -224,7 +273,7 @@ pub fn run(params: RenderParams) -> Result<(), String> {
         delegate,
         outbox,
         device,
-        audio: Audio::new(false, events),
+        audio: Audio::new(events),
         controls: Controls::default(),
         overlay: None,
         devtools_port: None,
@@ -245,10 +294,10 @@ pub fn run(params: RenderParams) -> Result<(), String> {
 }
 
 /// The plugin replaces a renderer (restart, dev tools, plugin reload) without waiting for the old
-/// one, which still saves its cookies into the same profile for up to SHUTDOWN_GRACE (and is
-/// killed 15 s after being asked to stop). Waits until no other renderer holds the profile.
+/// one, which still saves its cookies into the same profile for up to SHUTDOWN_GRACE. Waits until
+/// no other renderer holds the profile: the lock is released when that process exits or is
+/// killed (RenderProcess.cs kills it 15 s after asking it to stop).
 fn lock_storage(storage: &Path) -> Result<std::fs::File, String> {
-    const WAIT: Duration = Duration::from_secs(20);
     std::fs::create_dir_all(storage).map_err(|e| format!("cannot create {}: {e}", storage.display()))?;
     let path = storage.join("renderer.lock");
     let file = std::fs::File::options()
@@ -257,19 +306,8 @@ fn lock_storage(storage: &Path) -> Result<std::fs::File, String> {
         .write(true)
         .open(&path)
         .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-    let deadline = Instant::now() + WAIT;
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(format!("{} is still used by another renderer", storage.display()));
-            }
-            Err(std::fs::TryLockError::Error(error)) => return Err(format!("cannot lock {}: {error}", path.display())),
-        }
-    }
+    file.lock().map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
+    Ok(file)
 }
 
 /// ANGLE's compiled-program cache, shared by all overlays: `<storage>/shader-cache/<build>`,
@@ -290,7 +328,6 @@ fn free_local_port() -> Result<u16, String> {
 
 fn build_servo(params: &RenderParams, events: Sender<Event>) -> Result<Servo, String> {
     let storage = PathBuf::from(&params.storage_dir);
-    std::fs::create_dir_all(&storage).map_err(|e| format!("cannot create {}: {e}", storage.display()))?;
 
     // Each overlay has its own process and profile directory, so cookies, localStorage
     // and caches are isolated per overlay (as with upstream's per-overlay CEF cache).
@@ -362,6 +399,9 @@ impl App {
             if let Some(result) = self.exit.take() {
                 return result;
             }
+            if let Some(overlay) = self.overlay.as_mut() {
+                overlay.apply_pending_resize();
+            }
             self.servo.spin_event_loop();
             self.handle_page_events();
             self.tick(Instant::now());
@@ -402,16 +442,9 @@ impl App {
             return log::warn!("message for overlay {guid} before NewOverlay");
         };
         if let Some(msg) = call.navigate {
-            let url = parse_url(&msg.url);
-            if overlay.webview.url().as_ref() == Some(&url) {
-                overlay.webview.reload();
-            } else {
-                overlay.webview.load(url);
-            }
+            overlay.navigate(&msg.url);
         } else if let Some(msg) = call.resize_overlay {
-            overlay.webview.resize(PhysicalSize::new(msg.width.max(1) as u32, msg.height.max(1) as u32));
-            overlay.needs_paint = true;
-            overlay.hit_test = None;
+            overlay.pending_size = Some(overlay_size(msg.width, msg.height));
         } else if let Some(msg) = call.inject_user_css {
             overlay.css = msg.css;
             overlay.apply_css();
@@ -426,17 +459,9 @@ impl App {
         } else if let Some(msg) = call.framerate {
             overlay.clock.set_framerate(msg.framerate);
         } else if let Some(msg) = call.visibility {
-            if msg.visible != overlay.visible {
-                overlay.visible = msg.visible;
-                if msg.visible {
-                    overlay.webview.show();
-                    overlay.needs_paint = true;
-                } else {
-                    overlay.webview.hide();
-                }
-            }
+            overlay.set_visible(msg.visible);
         } else if let Some(msg) = call.focus {
-            overlay.webview.set_focused(msg.focused);
+            overlay.set_focused(msg.focused);
         }
     }
 
@@ -445,9 +470,9 @@ impl App {
             return log::warn!("NewOverlay for a different overlay ignored");
         }
         self.overlay = None; // a repeated NewOverlay replaces the overlay
-        let size = PhysicalSize::new(msg.width.max(1) as u32, msg.height.max(1) as u32);
+        let size = overlay_size(msg.width, msg.height);
         let clock = FrameClock::new(msg.framerate);
-        let frame = match FrameContext::new(self.guid, &self.device, size, clock.clone()) {
+        let frame = match FrameContext::new(self.guid, &self.device, size, clock.clone(), self.outbox.clone()) {
             Ok(frame) => frame,
             Err(error) => return self.fail(error),
         };
@@ -484,8 +509,8 @@ impl App {
             mouse: None,
             reported_cursor: None,
             hit_test: None,
+            pending_size: None,
         });
-        self.announce_frame_buffer();
     }
 
     fn fail(&mut self, error: String) {
@@ -505,19 +530,10 @@ impl App {
             overlay.mouse = Some((msg.x, msg.y));
             webview.notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(point)));
         }
-        for button in input::mouse_buttons(msg.down) {
-            webview.notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(
-                MouseButtonAction::Down,
-                button,
-                point,
-            )));
-        }
-        for button in input::mouse_buttons(msg.up) {
-            webview.notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(
-                MouseButtonAction::Up,
-                button,
-                point,
-            )));
+        for (action, mask) in [(MouseButtonAction::Down, msg.down), (MouseButtonAction::Up, msg.up)] {
+            for button in input::mouse_buttons(mask) {
+                webview.notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(action, button, point)));
+            }
         }
         if msg.wheel_x != 0.0 || msg.wheel_y != 0.0 {
             let delta = WheelDelta {
@@ -539,16 +555,15 @@ impl App {
         let Some((x, y)) = overlay.mouse else { return };
         let position = (x.max(0.0) as u32, y.max(0.0) as u32);
         let frame = overlay.frame.frames_presented();
-        let transparent = match overlay.hit_test {
-            Some((cached_position, cached_frame, transparent)) if cached_position == position && cached_frame == frame => {
-                transparent
-            }
-            _ => {
+        let cached = overlay.hit_test.filter(|hit| hit.position == position && hit.frame == frame);
+        let transparent = cached.map_or_else(
+            || {
                 let transparent = overlay.frame.alpha_at(position.0, position.1) == Some(0);
-                overlay.hit_test = Some((position, frame, transparent));
+                overlay.hit_test = Some(HitTest { position, frame, transparent });
                 transparent
-            }
-        };
+            },
+            |hit| hit.transparent,
+        );
         let cursor = if transparent { BwCursor::BrowsingwayNoCapture } else { input::cursor_to_protocol(overlay.webview.cursor()) };
         if overlay.reported_cursor != Some(cursor) {
             overlay.reported_cursor = Some(cursor);
@@ -612,7 +627,6 @@ impl App {
                 }
             }
         }
-        self.announce_frame_buffer();
     }
 
     fn send_devtools(&self, port: u16) {
@@ -620,12 +634,6 @@ impl App {
             dev_tools: Some(Box::new(DevToolsMessage { guid: self.guid.to_vec(), port })),
             ..Default::default()
         });
-    }
-
-    fn announce_frame_buffer(&self) {
-        if let Some(message) = self.overlay.as_ref().and_then(|o| o.frame.take_announcement()) {
-            self.send(RpcCall { frame_buffer: Some(Box::new(message)), ..Default::default() });
-        }
     }
 
     /// Runs due animation ticks and paints at most once per frame interval.
@@ -640,7 +648,6 @@ impl App {
             overlay.last_paint = Some(now);
             overlay.webview.paint();
             overlay.frame.present();
-            self.announce_frame_buffer();
             self.update_cursor();
         }
     }
@@ -666,6 +673,11 @@ fn console_log_level(level: ConsoleLogLevel) -> log::Level {
         log::Level::Warn => log::Level::Warn,
         _ => log::Level::Debug,
     }
+}
+
+/// A size from the plugin (whole pixels, at least 1x1).
+fn overlay_size(width: i32, height: i32) -> PhysicalSize<u32> {
+    PhysicalSize::new(width.max(1) as u32, height.max(1) as u32)
 }
 
 fn zoom_factor(percent: f32) -> f32 {

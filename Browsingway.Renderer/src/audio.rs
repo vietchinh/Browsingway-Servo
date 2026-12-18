@@ -10,6 +10,7 @@
 //! token: a sound that ends reports `(id, token)`, so a report that crosses a newer `play` of
 //! the same element is recognised as stale on both sides.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use std::sync::Arc;
@@ -99,8 +100,8 @@ struct Sound {
 }
 
 pub struct Audio {
-    output: Option<MixerDeviceSink>,
-    output_failed: bool,
+    /// The default output device, opened on the first sound (`None` if there is none).
+    output: OnceCell<Option<MixerDeviceSink>>,
     clips: ClipCache,
     sounds: HashMap<String, Sound>,
     muted: bool,
@@ -109,8 +110,8 @@ pub struct Audio {
 }
 
 impl Audio {
-    pub fn new(muted: bool, ended: Sender<Event>) -> Self {
-        Self { output: None, output_failed: false, clips: ClipCache::default(), sounds: HashMap::new(), muted, ended }
+    pub fn new(ended: Sender<Event>) -> Self {
+        Self { output: OnceCell::new(), clips: ClipCache::default(), sounds: HashMap::new(), muted: false, ended }
     }
 
     pub fn set_muted(&mut self, muted: bool) {
@@ -214,21 +215,15 @@ impl Audio {
         if self.muted { 0.0 } else { volume.clamp(0.0, 1.0) }
     }
 
-    fn output(&mut self) -> Option<&MixerDeviceSink> {
-        if self.output.is_none() && !self.output_failed {
-            match DeviceSinkBuilder::open_default_sink() {
-                Ok(mut sink) => {
-                    sink.log_on_drop(false);
-                    self.output = Some(sink);
-                }
-                Err(error) => {
-                    log::warn!("no audio output: {error}");
-                    self.output_failed = true;
-                }
-            }
-        }
-        self.output.as_ref()
+    fn output(&self) -> Option<&MixerDeviceSink> {
+        self.output.get_or_init(open_output).as_ref()
     }
+}
+
+fn open_output() -> Option<MixerDeviceSink> {
+    let mut sink = DeviceSinkBuilder::open_default_sink().inspect_err(|error| log::warn!("no audio output: {error}")).ok()?;
+    sink.log_on_drop(false);
+    Some(sink)
 }
 
 #[cfg(test)]
@@ -257,7 +252,8 @@ mod tests {
     #[test]
     fn muting_and_unknown_sounds_are_harmless() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut audio = Audio::new(true, tx);
+        let mut audio = Audio::new(tx);
+        audio.set_muted(true);
         assert_eq!(audio.gain(0.7), 0.0);
         audio.handle(Command::Play { id: "a-1".into(), token: 4, src: "missing".into(), volume: 1.0, looping: false, restart: false });
         // An unknown sound ends at once, with the token of its play.

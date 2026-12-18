@@ -18,7 +18,14 @@ enum Pending {
 #[derive(Default)]
 pub struct Controls {
     next_id: u64,
-    pending: Vec<(u64, EmbedderControlId, Pending)>,
+    pending: Vec<PendingControl>,
+}
+
+/// A control the plugin is showing: our id (in the messages) and Servo's.
+struct PendingControl {
+    id: u64,
+    servo_id: EmbedderControlId,
+    control: Pending,
 }
 
 impl Controls {
@@ -30,7 +37,7 @@ impl Controls {
         let call = match control {
             EmbedderControl::SelectElement(select) => {
                 let message = select_message(guid, id, &select);
-                self.pending.push((id, servo_id, Pending::Select(select)));
+                self.pending.push(PendingControl { id, servo_id, control: Pending::Select(select) });
                 RpcCall { show_select: Some(Box::new(message)), ..Default::default() }
             }
             EmbedderControl::SimpleDialog(dialog) => {
@@ -46,7 +53,7 @@ impl Controls {
                     message: Some(dialog.message().to_owned()),
                     default_value,
                 };
-                self.pending.push((id, servo_id, Pending::Dialog(dialog)));
+                self.pending.push(PendingControl { id, servo_id, control: Pending::Dialog(dialog) });
                 RpcCall { show_dialog: Some(Box::new(message)), ..Default::default() }
             }
             EmbedderControl::ContextMenu(menu) => {
@@ -65,10 +72,9 @@ impl Controls {
 
     /// Servo no longer needs a control (e.g. the page navigated away).
     pub fn hide(&mut self, guid: Guid, servo_id: EmbedderControlId) -> Option<RpcCall> {
-        let index = self.pending.iter().position(|(_, id, _)| *id == servo_id)?;
-        let (id, _, _) = self.pending.remove(index);
+        let hidden = self.remove_where(|pending| pending.servo_id == servo_id)?;
         Some(RpcCall {
-            hide_control: Some(Box::new(HideControlMessage { guid: guid.to_vec(), control_id: id })),
+            hide_control: Some(Box::new(HideControlMessage { guid: guid.to_vec(), control_id: hidden.id })),
             ..Default::default()
         })
     }
@@ -97,8 +103,12 @@ impl Controls {
     }
 
     fn take(&mut self, id: u64) -> Option<Pending> {
-        let index = self.pending.iter().position(|(pending_id, _, _)| *pending_id == id)?;
-        Some(self.pending.remove(index).2)
+        self.remove_where(|pending| pending.id == id).map(|pending| pending.control)
+    }
+
+    fn remove_where(&mut self, matches: impl Fn(&PendingControl) -> bool) -> Option<PendingControl> {
+        let index = self.pending.iter().position(matches)?;
+        Some(self.pending.remove(index))
     }
 }
 

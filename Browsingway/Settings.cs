@@ -43,9 +43,13 @@ internal class Settings : IDisposable
 	/// </summary>
 	private Configuration? ImportOfficialConfiguration()
 	{
-		string? directory = Services.PluginInterface.ConfigFile.DirectoryName;
-		string path = Path.Combine(directory ?? "", "Browsingway.json");
-		if (directory is null || !File.Exists(path))
+		if (Services.PluginInterface.ConfigFile.DirectoryName is not { } directory)
+		{
+			return null;
+		}
+
+		string path = Path.Combine(directory, "Browsingway.json");
+		if (!File.Exists(path))
 		{
 			return null;
 		}

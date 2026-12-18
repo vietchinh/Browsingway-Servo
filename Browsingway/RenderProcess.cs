@@ -14,7 +14,6 @@ internal sealed class RenderProcess : IDisposable
 	private int _stopping;
 
 	public BrowsingwayRpc Rpc { get; }
-	public bool DevTools { get; }
 	public DateTime StartTime { get; private set; }
 
 	/// <summary>The renderer exited without being asked to (crash). Raised on a thread-pool thread.</summary>
@@ -22,7 +21,6 @@ internal sealed class RenderProcess : IDisposable
 
 	public RenderProcess(Guid overlay, string pluginDir, string storageDir, bool devTools)
 	{
-		DevTools = devTools;
 		// Unique per instance: a renderer that is still shutting down keeps its pipes open, also
 		// across a plugin reload (where a static counter would start over).
 		string pipeName = $"browsingway-{Environment.ProcessId}-{overlay:N}-{Guid.NewGuid():N}";
@@ -38,7 +36,7 @@ internal sealed class RenderProcess : IDisposable
 			IpcChannelName = pipeName,
 			DxgiAdapterLuidLow = DxHandler.AdapterLuid.LowPart,
 			DxgiAdapterLuidHigh = DxHandler.AdapterLuid.HighPart,
-			ParentPid = Environment.ProcessId,
+			ParentPid = Environment.ProcessId, // unused: the renderer notices the plugin going away through the pipes
 			Guid = overlay.ToByteArray(),
 			StorageDir = storageDir,
 			DevTools = devTools
@@ -121,13 +119,15 @@ internal sealed class RenderProcess : IDisposable
 			return;
 		}
 
-		if (line.StartsWith("ERROR ", StringComparison.Ordinal))
-			Services.PluginLog.Error($"[Render] {line[6..]}");
-		else if (line.StartsWith("WARN ", StringComparison.Ordinal))
-			Services.PluginLog.Warning($"[Render] {line[5..]}");
-		else if (line.StartsWith("INFO ", StringComparison.Ordinal))
-			Services.PluginLog.Info($"[Render] {line[5..]}");
-		else
-			Services.PluginLog.Debug($"[Render] {line}");
+		int space = line.IndexOf(' ');
+		string level = space > 0 ? line[..space] : "";
+		string message = line[(space + 1)..];
+		switch (level)
+		{
+			case "ERROR": Services.PluginLog.Error($"[Render] {message}"); break;
+			case "WARN": Services.PluginLog.Warning($"[Render] {message}"); break;
+			case "INFO": Services.PluginLog.Info($"[Render] {message}"); break;
+			default: Services.PluginLog.Debug($"[Render] {line}"); break;
+		}
 	}
 }

@@ -15,9 +15,13 @@ namespace Browsingway;
 /// </summary>
 internal sealed unsafe class FrameSource : IDisposable
 {
-	private const uint Magic = 0x31465742;
-	private const int Fresh = 0x100;
+	// Frame channel header (ToPluginMessages.fbs; FRAME_* in the renderer's protocol crate).
 	private const int HeaderSize = 64;
+	private const uint Magic = 0x31465742;
+	private const int ReadyOffset = 4;
+	private const int SlotsOffset = 8;
+	private const int SlotMask = 0xFF;
+	private const int Fresh = 0x100;
 
 	private readonly MemoryMappedFile _file;
 	private readonly MemoryMappedViewAccessor _view;
@@ -47,7 +51,7 @@ internal sealed unsafe class FrameSource : IDisposable
 				throw new InvalidDataException($"{msg.Channel} is not a Browsingway frame channel");
 			}
 
-			int slots = *(int*)(_base + 8);
+			int slots = *(int*)(_base + SlotsOffset);
 			if (msg.TextureHandles.Count != slots)
 			{
 				throw new InvalidDataException($"{msg.TextureHandles.Count} texture handles for {slots} slots");
@@ -102,13 +106,13 @@ internal sealed unsafe class FrameSource : IDisposable
 	/// <summary>Takes the newest published slot, if any (lock-free triple buffer).</summary>
 	private void TryTakeFresh()
 	{
-		int* ready = (int*)(_base + 4);
+		int* ready = (int*)(_base + ReadyOffset);
 		if ((Volatile.Read(ref *ready) & Fresh) == 0)
 		{
 			return;
 		}
 
-		_front = Interlocked.Exchange(ref *ready, _front) & 0xFF;
+		_front = Interlocked.Exchange(ref *ready, _front) & SlotMask;
 		_hasFrame = true;
 	}
 

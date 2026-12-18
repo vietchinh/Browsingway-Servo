@@ -15,7 +15,8 @@ pub fn start() -> String {
     format!("http://{http}/?ws=ws://{websocket}/")
 }
 
-fn listen(handler: fn(TcpStream)) -> SocketAddr {
+/// Accepts connections on a free local port, one thread per connection.
+pub fn listen(handler: impl Fn(TcpStream) + Send + Copy + 'static) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     std::thread::spawn(move || {
@@ -29,13 +30,16 @@ fn listen(handler: fn(TcpStream)) -> SocketAddr {
 fn serve_resource(stream: TcpStream) {
     let Some(path) = read_request_path(&stream) else { return };
     let (status, content_type, body) = resource(&path);
-    let mut stream = &stream;
+    respond(&stream, status, content_type, &body);
+}
+
+pub fn respond(mut stream: &TcpStream, status: &str, content_type: &str, body: &[u8]) {
     let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-    let _ = stream.write_all(&body);
+    let _ = stream.write_all(body);
 }
 
 /// The path of a GET request, without its query; the headers are read and dropped.
-fn read_request_path(stream: &TcpStream) -> Option<String> {
+pub fn read_request_path(stream: &TcpStream) -> Option<String> {
     let mut lines = BufReader::new(stream).lines();
     let request = lines.next()?.ok()?;
     lines.map_while(Result::ok).take_while(|header| !header.is_empty()).for_each(drop);
@@ -88,7 +92,7 @@ fn serve_combat_data(stream: TcpStream) {
     if socket.read().is_err() {
         return;
     }
-    let mut random = XorShift(0x9E37_79B9_7F4A_7C15);
+    let mut random = fastrand::Rng::with_seed(0x9E37_79B9_7F4A_7C15);
     for second in 1.. {
         std::thread::sleep(Duration::from_secs(1));
         if socket.send(combat_data(second, &mut random).to_string().into()).is_err() {
@@ -97,7 +101,7 @@ fn serve_combat_data(stream: TcpStream) {
     }
 }
 
-fn combat_data(second: u64, random: &mut XorShift) -> Value {
+fn combat_data(second: u64, random: &mut fastrand::Rng) -> Value {
     const PARTY: [(&str, &str); 8] =
         [("YOU", "Pld"), ("Player A", "War"), ("Player B", "Whm"), ("Player C", "Sch"),
          ("Player D", "Mnk"), ("Player E", "Drg"), ("Player F", "Brd"), ("Player G", "Blm")];
@@ -106,18 +110,18 @@ fn combat_data(second: u64, random: &mut XorShift) -> Value {
         .iter()
         .enumerate()
         .map(|(i, (name, job))| {
-            let dps = 8000.0 + i as f64 * 900.0 + random.unit() * 1000.0 - 500.0;
+            let dps = 8000.0 + i as f64 * 900.0 + random.f64() * 1000.0 - 500.0;
             let healer = matches!(*job, "Whm" | "Sch");
-            let hps = if healer { 4000.0 + random.unit() * 800.0 } else { 0.0 };
+            let hps = if healer { 4000.0 + random.f64() * 800.0 } else { 0.0 };
             (name.to_string(), json!({
                 "name": name, "Job": job, "duration": duration, "DURATION": second.to_string(),
                 "damage": ((dps * second as f64) as u64).to_string(), "damage%": format!("{}%", 9 + i),
                 "encdps": format!("{dps:.2}"), "ENCDPS": (dps as u64).to_string(),
                 "enchps": format!("{hps:.2}"), "ENCHPS": (hps as u64).to_string(),
-                "crithit%": format!("{}%", 20 + random.below(10)), "DirectHitPct": format!("{}%", 25 + random.below(15)),
-                "CritDirectHitPct": format!("{}%", 4 + random.below(5)), "OverHealPct": format!("{}%", random.below(40)),
-                "deaths": (random.below(30) == 0) as u8, "maxhit": format!("Skill-{}", 30_000 + random.below(40_000)),
-                "swings": (second * 2).to_string(), "Last10DPS": format!("{:.0}", dps * (0.8 + random.unit() * 0.4)),
+                "crithit%": format!("{}%", 20 + random.u64(..10)), "DirectHitPct": format!("{}%", 25 + random.u64(..15)),
+                "CritDirectHitPct": format!("{}%", 4 + random.u64(..5)), "OverHealPct": format!("{}%", random.u64(..40)),
+                "deaths": (random.u64(..30) == 0) as u8, "maxhit": format!("Skill-{}", 30_000 + random.u64(..40_000)),
+                "swings": (second * 2).to_string(), "Last10DPS": format!("{:.0}", dps * (0.8 + random.f64() * 0.4)),
             }))
         })
         .collect();
@@ -130,24 +134,4 @@ fn combat_data(second: u64, random: &mut XorShift) -> Value {
         },
         "Combatant": combatants,
     })
-}
-
-/// Deterministic numbers for the combat data (no rand dependency; quality doesn't matter here).
-struct XorShift(u64);
-
-impl XorShift {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    fn unit(&mut self) -> f64 {
-        (self.next() >> 11) as f64 / (1u64 << 53) as f64
-    }
-
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n
-    }
 }

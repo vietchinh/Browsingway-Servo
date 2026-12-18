@@ -15,10 +15,6 @@ internal partial class Overlay
 	private const int MaxRestarts = 5;
 	private static readonly TimeSpan HealthyAfter = TimeSpan.FromSeconds(5);
 	private static readonly Vector2 DefaultSize = new(640, 480);
-	// The renderer answers a resize with a new FrameBuffer. It does not when the size it ends up
-	// with is unchanged or the resize failed, so a resize also counts as answered after a while.
-	private static readonly TimeSpan ResizeTimeout = TimeSpan.FromSeconds(2);
-	private const int MaxTextureSize = 16384;
 
 	private readonly string _pluginDir;
 	private readonly string _storageDir;
@@ -29,8 +25,6 @@ internal partial class Overlay
 	private int _restartCount;
 	private bool _devTools;
 
-	private (int Width, int Height) _sentSize;
-	private DateTime _resizeSentAt;
 	private bool? _sentVisible;
 	private bool? _sentFocus;
 
@@ -42,8 +36,6 @@ internal partial class Overlay
 	private void StartRenderer()
 	{
 		_size = Vector2.Zero;
-		_resizing = false;
-		_sentSize = default;
 		_sentVisible = null;
 		_sentFocus = null;
 		_captureCursor = true;
@@ -164,6 +156,9 @@ internal partial class Overlay
 
 	#region size, visibility and focus
 
+	// Sizes go to the renderer as they change; it applies only the latest one per frame, so
+	// upstream's _resizing (waiting for the texture of the previous resize) stays false.
+
 	/// <summary>
 	/// Hidden overlays (hidden, out of combat, ...) keep running but stop painting. Ones that
 	/// start hidden are still created, at a default size, so their scripts run and they are up
@@ -197,14 +192,13 @@ internal partial class Overlay
 
 	private void SendNewOverlay(Vector2 size, bool visible)
 	{
-		_sentSize = RendererSize(size);
 		_renderProcess?.Rpc.NewOverlay(new NewOverlayMessage
 		{
-			Guid = RenderGuid.ToByteArray(),
+			Guid = RenderGuid.ToByteArray(), // required by the schema
 			Id = _overlayConfig.Name,
 			Url = _overlayConfig.Url,
-			Width = _sentSize.Width,
-			Height = _sentSize.Height,
+			Width = (int)size.X,
+			Height = (int)size.Y,
 			Zoom = _overlayConfig.Zoom,
 			Framerate = _overlayConfig.Framerate,
 			Muted = _overlayConfig.Muted,
@@ -213,30 +207,9 @@ internal partial class Overlay
 			Visible = visible
 		});
 		_sentVisible = visible;
-		AwaitFrames();
 	}
 
-	/// <summary>Sends the size the renderer will actually use, unless it already has it.</summary>
-	private void SendResize(Vector2 size)
-	{
-		(int Width, int Height) rendererSize = RendererSize(size);
-		if (rendererSize == _sentSize) return;
-		_renderProcess?.Rpc.ResizeOverlay(rendererSize.Width, rendererSize.Height);
-		_sentSize = rendererSize;
-		AwaitFrames();
-	}
-
-	private void AwaitFrames()
-	{
-		_resizing = true;
-		_resizeSentAt = DateTime.Now;
-	}
-
-	private bool ResizePending() => _resizing && DateTime.Now - _resizeSentAt < ResizeTimeout;
-
-	/// <summary>The size the renderer will use: whole pixels, clamped like clamp_size in frame.rs.</summary>
-	private static (int Width, int Height) RendererSize(Vector2 size) =>
-		(Math.Clamp((int)size.X, 1, MaxTextureSize), Math.Clamp((int)size.Y, 1, MaxTextureSize));
+	private void SendResize(Vector2 size) => _renderProcess?.Rpc.ResizeOverlay((int)size.X, (int)size.Y);
 
 	#endregion
 
@@ -283,8 +256,7 @@ internal partial class Overlay
 		if (!ImGui.BeginPopup(popupId))
 		{
 			// Closed by clicking elsewhere / Escape.
-			_renderProcess.Rpc.SelectResult(msg.ControlId, null);
-			_select = null;
+			AnswerSelect(null);
 			return;
 		}
 
@@ -311,20 +283,28 @@ internal partial class Overlay
 			}
 			else if (ImGui.Selectable(label, selected, option.Disabled ? ImGuiSelectableFlags.Disabled : ImGuiSelectableFlags.None))
 			{
-				_renderProcess.Rpc.SelectResult(msg.ControlId, new List<int> { option.Index });
-				_select = null;
-				ImGui.CloseCurrentPopup();
+				AnswerSelect(new List<int> { option.Index });
 			}
 		}
 
 		if (msg.Multiple && ImGui.Button("OK"))
 		{
-			_renderProcess.Rpc.SelectResult(msg.ControlId, select.Selected.ToList());
-			_select = null;
-			ImGui.CloseCurrentPopup();
+			AnswerSelect(select.Selected.ToList());
 		}
 
 		ImGui.EndPopup();
+	}
+
+	/// <summary>Answers the open select (null: dismissed) and closes its popup.</summary>
+	private void AnswerSelect(List<int>? selected)
+	{
+		if (_select is { } select)
+		{
+			_renderProcess?.Rpc.SelectResult(select.Message.ControlId, selected);
+		}
+
+		_select = null;
+		ImGui.CloseCurrentPopup();
 	}
 
 	/// <summary>alert()/confirm()/prompt(), clearly labelled as coming from the page.</summary>

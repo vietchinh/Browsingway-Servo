@@ -13,7 +13,7 @@ mod texture;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use bw_protocol::FRAME_FRESH;
+use bw_protocol::{FRAME_FRESH, FRAME_SLOT_MASK};
 
 pub use pipes::PipeServers;
 pub use texture::SharedTextureReader;
@@ -24,7 +24,7 @@ pub fn take_fresh_slot(ready: &AtomicU32, front: &mut usize) -> bool {
     if ready.load(Ordering::Acquire) & FRAME_FRESH == 0 {
         return false;
     }
-    *front = (ready.swap(*front as u32, Ordering::AcqRel) & 0xFF) as usize;
+    *front = (ready.swap(*front as u32, Ordering::AcqRel) & FRAME_SLOT_MASK) as usize;
     true
 }
 

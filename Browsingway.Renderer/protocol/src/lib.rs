@@ -25,7 +25,12 @@ pub const FRAME_CHANNEL_MAGIC: u32 = 0x3146_5742;
 pub const FRAME_CHANNEL_HEADER_SIZE: usize = 64;
 /// Number of buffers in a frame channel (triple buffering).
 pub const FRAME_SLOTS: usize = 3;
-/// "fresh" bit of the ready word.
+/// Header words (u32): the magic, the ready word and the slot count.
+pub const FRAME_WORD_MAGIC: usize = 0;
+pub const FRAME_WORD_READY: usize = 1;
+pub const FRAME_WORD_SLOTS: usize = 2;
+/// Ready word: bits 0-7 are the slot index, FRAME_FRESH marks an unseen frame.
+pub const FRAME_SLOT_MASK: u32 = 0xFF;
 pub const FRAME_FRESH: u32 = 0x100;
 
 /// Serializes one call into a standalone FlatBuffer.
@@ -115,15 +120,7 @@ impl Guid {
 impl fmt::Display for Guid {
     /// Same text as .NET's `Guid.ToString()` (the first three groups are little-endian).
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let b = &self.0;
-        write!(
-            f,
-            "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-            u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-            u16::from_le_bytes([b[4], b[5]]),
-            u16::from_le_bytes([b[6], b[7]]),
-            b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
-        )
+        fmt::Display::fmt(&uuid::Uuid::from_bytes_le(self.0), f)
     }
 }
 
