@@ -1,0 +1,31 @@
+# Cross-compilation of the renderer from Linux (or Windows) to x86_64-pc-windows-msvc.
+#
+# One-time machine setup:
+#   rustup target add x86_64-pc-windows-msvc
+#   cargo install xwin --locked
+#   sudo xwin --accept-license splat --output /opt/xwin     (Windows SDK + MSVC CRT)
+#   apt install clang lld llvm libclang-dev python3          (clang-cl, lld-link, llvm-lib)
+#
+# Paths below assume the SDK in /opt/xwin. Every [env] entry can be overridden by
+# exporting the variable (cargo never replaces variables that are already set).
+# On a Windows machine with Visual Studio, delete the [env] section and the linker line.
+
+[build]
+target = "x86_64-pc-windows-msvc"
+
+[target.x86_64-pc-windows-msvc]
+linker = "lld-link"
+
+[env]
+# tools/clang-cl wraps clang-cl to fix a Windows-only path in mozangle's build.rs.
+CC_x86_64_pc_windows_msvc = { value = "tools/clang-cl", relative = true }
+CXX_x86_64_pc_windows_msvc = { value = "tools/clang-cl", relative = true }
+AR_x86_64_pc_windows_msvc = "llvm-lib"
+CFLAGS_x86_64_pc_windows_msvc = "--target=x86_64-pc-windows-msvc -fuse-ld=lld -Wno-unused-command-line-argument /imsvc/opt/xwin/crt/include /imsvc/opt/xwin/sdk/include/ucrt /imsvc/opt/xwin/sdk/include/um /imsvc/opt/xwin/sdk/include/shared /imsvc/opt/xwin/sdk/include/winrt"
+CXXFLAGS_x86_64_pc_windows_msvc = "--target=x86_64-pc-windows-msvc -fuse-ld=lld -Wno-unused-command-line-argument /imsvc/opt/xwin/crt/include /imsvc/opt/xwin/sdk/include/ucrt /imsvc/opt/xwin/sdk/include/um /imsvc/opt/xwin/sdk/include/shared /imsvc/opt/xwin/sdk/include/winrt"
+BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_msvc = "-isystem/opt/xwin/crt/include -isystem/opt/xwin/sdk/include/ucrt -isystem/opt/xwin/sdk/include/um -isystem/opt/xwin/sdk/include/shared -isystem/opt/xwin/sdk/include/winrt"
+# lld-link (both when rustc links and when ANGLE's DLLs are linked through clang-cl)
+# finds the CRT and SDK import libraries through LIB.
+LIB = "/opt/xwin/crt/lib/x86_64;/opt/xwin/sdk/lib/um/x86_64;/opt/xwin/sdk/lib/ucrt/x86_64"
+# aws-lc-sys (TLS) ships pre-assembled NASM objects for Windows; no nasm needed.
+AWS_LC_SYS_PREBUILT_NASM = "1"

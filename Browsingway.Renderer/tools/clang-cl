@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# clang-cl shim for cross-compiling from Linux (used via .cargo/config.toml).
+#
+# mozangle's build.rs links libEGL/libGLESv2 with `/Fo<out_dir>\`. On Windows the trailing
+# backslash marks a directory; on Linux clang-cl does not treat `\` as a separator and fails
+# with "cannot specify '/Fo...\' when compiling multiple source files". Rewrite that trailing
+# backslash to `/` and pass every other argument through unchanged.
+args=()
+for a in "$@"; do
+	case "$a" in
+		/Fo*\\ | -Fo*\\) args+=("${a%\\}/") ;;
+		*) args+=("$a") ;;
+	esac
+done
+exec "${BW_REAL_CLANG_CL:-clang-cl}" "${args[@]}"

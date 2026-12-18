@@ -14,6 +14,9 @@ table NewOverlayMessage (fs_serializer) {
 	Zoom: float;
 	Muted: bool;
 	CustomCss: string (required);
+	// Device pixels per CSS pixel of the game window (1.0 at 96 DPI).
+	DpiScale: float = 1.0;
+	Visible: bool = true;
 }
 
 table NavigateMessage (fs_serializer) {
@@ -52,11 +55,13 @@ table RemoveOverlayMessage (fs_serializer) {
 
 table MouseButtonMessage (fs_serializer) {
     Guid : [ubyte] (required);
-    Double : MouseButton;
-    Down : MouseButton;
+    // Masks of MouseButton values.
+    Double : uint;
+    Down : uint;
     Leaving : bool;
-    Modifier : InputModifier;
-    Up : MouseButton;
+    // Mask of InputModifier values.
+    Modifier : ubyte;
+    Up : uint;
     WheelX : float;
     WheelY : float;
     X : float;
@@ -68,4 +73,40 @@ table KeyEventMessage (fs_serializer) {
     Msg : int;
     WParam : int;
     LParam : int;
+}
+
+// Frames per second the overlay may paint at (1-300).
+table FramerateMessage (fs_serializer) {
+    Guid : [ubyte] (required);
+    Framerate : int;
+}
+
+// Hidden overlays (hidden, hide-in-combat, hide-in-PvP, ...) stop painting entirely.
+table VisibilityMessage (fs_serializer) {
+    Guid : [ubyte] (required);
+    Visible : bool;
+}
+
+// Keyboard focus moved into or out of the overlay window.
+table FocusMessage (fs_serializer) {
+    Guid : [ubyte] (required);
+    Focused : bool;
+}
+
+// Answer to ShowSelectMessage.
+table SelectResultMessage (fs_serializer) {
+    Guid : [ubyte] (required);
+    ControlId : ulong;
+    // Indices into ShowSelectMessage.Options (option indices, not labels).
+    Selected : [int];
+    // false = popup dismissed without choosing.
+    Submitted : bool;
+}
+
+// Answer to ShowDialogMessage.
+table DialogResultMessage (fs_serializer) {
+    Guid : [ubyte] (required);
+    ControlId : ulong;
+    Confirmed : bool;
+    Value : string;
 }

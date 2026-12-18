@@ -1,14 +1,23 @@
+include "Enums.fbs";
+
 attribute "fs_serializer";
 
 namespace Browsingway.Common.Ipc;
 
+// Passed base64-encoded as the only command line argument of browsingway-renderer.exe.
+// One renderer process hosts exactly one overlay.
 table RenderParams (fs_serializer) {
-    CefAssemblyDir : string (required);
-    CefCacheDir : string (required);
-    DalamudAssemblyDir : string (required);
-    DxgiAdapterLuidHigh: int;
-    DxgiAdapterLuidLow: uint;
-    IpcChannelName : string (required);
-    KeepAliveHandleName : string (required);
+    // Overlay this process renders (16 bytes, System.Guid.ToByteArray() layout).
+    Guid : [ubyte] (required);
+    // Pipe the renderer reads RpcCalls from (\\.\pipe\... on Windows, a FIFO path elsewhere).
+    PipeToRenderer : string (required);
+    // Pipe the renderer writes RpcCalls to.
+    PipeToPlugin : string (required);
+    // Per-overlay profile directory (cookies, localStorage, HTTP cache).
+    StorageDir : string (required);
+    DxgiAdapterLuidHigh : int;
+    DxgiAdapterLuidLow : uint;
     ParentPid : int;
+    // Start the Servo devtools server (Firefox remote protocol) on 127.0.0.1.
+    DevTools : bool;
 }

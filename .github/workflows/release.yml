@@ -1,0 +1,102 @@
+# Release: on a `v*` tag, build the renderer with PGO on Windows, package the plugin, and publish
+# a GitHub release with latest.zip and pluginmaster.json. Users add this custom repository URL
+# in Dalamud (Settings > Experimental > Custom Plugin Repositories):
+#   https://github.com/vietchinh/Browsingway-Servo/releases/latest/download/pluginmaster.json
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      pgo:
+        description: "Build the renderer with profile-guided optimization"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          # 10: the plugin; 8: the runtime FlatSharp's schema compiler runs on.
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal --component llvm-tools && rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Browsingway.Renderer
+          # build-pgo.sh builds into target/pgo; cache the regular target dir only.
+          cache-targets: false
+
+      - name: Native Windows cargo config
+        # .cargo/config.toml is set up for cross-compiling from Linux; on Windows, Visual Studio
+        # provides the compiler, linker and SDK.
+        run: |
+          printf '[build]\ntarget = "x86_64-pc-windows-msvc"\n\n[env]\nAWS_LC_SYS_PREBUILT_NASM = "1"\n' > Browsingway.Renderer/.cargo/config.toml
+
+      - name: Dalamud
+        shell: pwsh
+        run: |
+          $dev = "$env:APPDATA\XIVLauncher\addon\Hooks\dev"
+          Invoke-WebRequest https://goatcorp.github.io/dalamud-distrib/latest.zip -OutFile dalamud.zip
+          Expand-Archive dalamud.zip -DestinationPath $dev -Force
+
+      - name: Third-party notices
+        working-directory: Browsingway.Renderer
+        run: |
+          cargo install cargo-about --locked --features cli
+          tools/third-party-notices.sh
+
+      - name: Renderer (PGO) and plugin
+        if: github.event_name == 'push' || inputs.pgo
+        working-directory: Browsingway.Renderer
+        run: tools/build-pgo.sh
+
+      - name: Renderer and plugin
+        if: github.event_name == 'workflow_dispatch' && !inputs.pgo
+        run: |
+          (cd Browsingway.Renderer && cargo build --release)
+          dotnet build Browsingway.sln -c Release
+
+      - name: pluginmaster.json
+        shell: pwsh
+        run: |
+          $repo = "https://github.com/${{ github.repository }}/releases/latest/download"
+          $manifest = Get-Content out/BrowsingwayServo/BrowsingwayServo.json -Raw | ConvertFrom-Json
+          $manifest | Add-Member DownloadLinkInstall "$repo/latest.zip"
+          $manifest | Add-Member DownloadLinkUpdate "$repo/latest.zip"
+          $manifest | Add-Member DownloadLinkTesting "$repo/latest.zip"
+          $manifest | Add-Member IsTestingExclusive $false
+          $manifest | Add-Member LastUpdate ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
+          ConvertTo-Json @($manifest) -Depth 5 | Set-Content out/pluginmaster.json
+
+      - name: Release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" out/BrowsingwayServo/latest.zip out/pluginmaster.json --generate-notes
+
+      - name: Artifacts (manual runs)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: BrowsingwayServo
+          path: |
+            out/BrowsingwayServo/latest.zip
+            out/pluginmaster.json

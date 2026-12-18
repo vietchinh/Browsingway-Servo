@@ -1,4 +1,3 @@
-﻿using Browsingway.Common.Ipc;
 using Dalamud.Configuration;
 
 namespace Browsingway;
@@ -7,6 +6,7 @@ namespace Browsingway;
 internal class Configuration : IPluginConfiguration
 {
 	public List<InlayConfiguration> Inlays = new();
+
 	public int Version { get; set; } = 0;
 }
 

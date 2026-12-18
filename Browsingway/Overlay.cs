@@ -1,77 +1,213 @@
 using Browsingway.Common.Ipc;
-using Dalamud.Game.ClientState.Objects.Enums;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Game.ClientState.Objects.Enums;
 using Dalamud.Interface.Textures;
 using Dalamud.Interface.Utility;
+using System.Collections.Concurrent;
 using System.Numerics;
 
 namespace Browsingway;
 
-internal class Overlay : IDisposable
+/// <summary>
+/// One overlay window: owns its renderer process, draws its frames with ImGui, forwards
+/// input, and shows the UI Servo leaves to the embedder (select popups, JS dialogs).
+/// </summary>
+internal sealed class Overlay : IDisposable
 {
+	private const int MaxRestarts = 5;
+	private static readonly TimeSpan HealthyAfter = TimeSpan.FromSeconds(5);
+	private static readonly Vector2 DefaultSize = new(640, 480);
+
 	private readonly InlayConfiguration _overlayConfig;
+	private readonly string _pluginDir;
+	private readonly string _storageDir;
+	private readonly ISharedImmediateTexture? _texErrorIcon;
 
-	private readonly RenderProcess _renderProcess;
-	private bool _captureCursor;
-	private ImGuiMouseCursor _cursor;
+	// Renderer events arrive on thread-pool threads and are applied at the start of Render().
+	private readonly ConcurrentQueue<Action> _pending = new();
 
-	private bool _mouseInWindow;
+	private RenderProcess? _renderProcess;
+	private FrameSource? _frame;
+	private Exception? _frameError;
+	private bool _failed;
+	private int _restartCount;
+	private bool _devTools;
 
+	private bool _created;
 	private bool _resizing;
 	private Vector2 _size;
-	private bool _hasRenderError = false;
-	private SharedTextureHandler? _textureHandler;
-	private Exception? _textureRenderException;
+	private bool? _sentVisible;
+	private bool? _sentFocus;
+
+	private bool _captureCursor = true;
+	private ImGuiMouseCursor _cursor;
+	private bool _mouseInWindow;
 	private bool _windowFocused;
 	private long _timeLastInCombat;
-	private ISharedImmediateTexture? _texErrorIcon;
 
-	public Overlay(RenderProcess renderProcess, InlayConfiguration overlayConfig, string pluginDir)
+	private PendingSelect? _select;
+	private PendingDialog? _dialog;
+
+	public Overlay(InlayConfiguration overlayConfig, string pluginDir, string pluginConfigDir)
 	{
-		_renderProcess = renderProcess;
-		// TODO: handle that the correct way
-		_renderProcess.Crashed += (_, _) =>
-		{
-			_size = Vector2.Zero;
-			_hasRenderError = true;
-		};
-
 		_overlayConfig = overlayConfig;
+		_pluginDir = pluginDir;
+		_storageDir = Path.Combine(pluginConfigDir, "storage", overlayConfig.Guid.ToString("N"));
 		_texErrorIcon = Services.TextureProvider.GetFromFile(Path.Combine(pluginDir, "dead.png"));
+		StartRenderer();
 	}
 
 	public Guid RenderGuid => _overlayConfig.Guid;
 
 	public void Dispose()
 	{
-		_textureHandler?.Dispose();
-		_ = _renderProcess.Rpc?.RemoveOverlay(RenderGuid);
+		StopRenderer();
 	}
+
+	#region renderer lifecycle
+
+	private void StartRenderer()
+	{
+		RenderProcess process = new(_overlayConfig.Guid, _pluginDir, _storageDir, _devTools);
+		process.Rpc.RendererReady += msg => _pending.Enqueue(() => OnRendererReady(process, msg));
+		process.Rpc.FrameBuffer += msg => _pending.Enqueue(() => OnFrameBuffer(process, msg));
+		process.Rpc.SetCursor += msg => _pending.Enqueue(() => SetCursor(msg.Cursor));
+		process.Rpc.ShowSelect += msg => _pending.Enqueue(() => _select = new PendingSelect(msg));
+		process.Rpc.ShowDialog += msg => _pending.Enqueue(() => _dialog = new PendingDialog(msg));
+		process.Rpc.HideControl += msg => _pending.Enqueue(() => HideControl(msg.ControlId));
+		process.Rpc.DevTools += msg => _pending.Enqueue(() => OnDevTools(msg.Port));
+		process.Exited += () => _pending.Enqueue(() => OnRendererExited(process));
+
+		_renderProcess = process;
+		_created = false;
+		_resizing = false;
+		_size = Vector2.Zero;
+		_sentVisible = null;
+		_sentFocus = null;
+		_captureCursor = true;
+		try
+		{
+			process.Start();
+		}
+		catch (Exception e)
+		{
+			Services.PluginLog.Error(e, $"Could not start the renderer for overlay '{_overlayConfig.Name}'");
+			_frameError = e;
+			_failed = true;
+		}
+	}
+
+	private void StopRenderer()
+	{
+		_frame?.Dispose();
+		_frame = null;
+		_select = null;
+		_dialog = null;
+		_renderProcess?.Dispose();
+		_renderProcess = null;
+	}
+
+	/// <summary>Restarts the renderer (Reload of a crashed overlay, dev tools).</summary>
+	public void Restart()
+	{
+		StopRenderer();
+		_failed = false;
+		_frameError = null;
+		_restartCount = 0;
+		StartRenderer();
+	}
+
+	private void OnRendererReady(RenderProcess process, RendererReadyMessage msg)
+	{
+		if (process != _renderProcess) return;
+		Services.PluginLog.Info($"Renderer for '{_overlayConfig.Name}' ready");
+	}
+
+	private void OnRendererExited(RenderProcess process)
+	{
+		if (process != _renderProcess) return;
+		bool wasHealthy = DateTime.Now - process.StartTime > HealthyAfter;
+		_restartCount = wasHealthy ? 1 : _restartCount + 1;
+		StopRenderer();
+		if (_restartCount > MaxRestarts)
+		{
+			Services.PluginLog.Error($"Renderer for '{_overlayConfig.Name}' keeps crashing - check the log. Use Reload to try again.");
+			_failed = true;
+			return;
+		}
+
+		Services.PluginLog.Error($"Renderer for '{_overlayConfig.Name}' exited unexpectedly, restarting (attempt {_restartCount}/{MaxRestarts}).");
+		StartRenderer();
+	}
+
+	private void OnFrameBuffer(RenderProcess process, FrameBufferMessage msg)
+	{
+		if (process != _renderProcess) return;
+		_resizing = false;
+		FrameSource? old = _frame;
+		try
+		{
+			_frame = new FrameSource(msg);
+			_frameError = null;
+		}
+		catch (Exception e)
+		{
+			Services.PluginLog.Error(e, $"Could not open the frame channel of '{_overlayConfig.Name}'");
+			_frame = null;
+			_frameError = e;
+		}
+
+		old?.Dispose();
+	}
+
+	private void OnDevTools(ushort port)
+	{
+		Services.Chat.Print(
+			$"[Browsingway] Dev tools for '{_overlayConfig.Name}' listen on 127.0.0.1:{port}. " +
+			"In Firefox open about:debugging, add this address under 'Network Location' and connect.");
+	}
+
+	#endregion
+
+	#region commands from settings
 
 	public void Navigate(string newUrl)
 	{
-		_ = _renderProcess.Rpc?.Navigate(RenderGuid, newUrl);
+		if (_failed)
+		{
+			// "Reload" on a crashed overlay starts a fresh renderer.
+			Restart();
+			return;
+		}
+
+		_renderProcess?.Rpc.Navigate(newUrl);
 	}
 
-	public void InjectUserCss(string css)
-	{
-		_ = _renderProcess.Rpc?.InjectUserCss(RenderGuid, css);
-	}
+	public void InjectUserCss(string css) => _renderProcess?.Rpc.InjectUserCss(css);
 
-	public void Zoom(float zoom)
-	{
-		_ = _renderProcess.Rpc?.Zoom(RenderGuid, zoom);
-	}
+	public void Zoom(float zoom) => _renderProcess?.Rpc.Zoom(zoom);
 
-	public void Mute(bool mute)
-	{
-		_ = _renderProcess.Rpc?.Mute(RenderGuid, mute);
-	}
+	public void Mute(bool mute) => _renderProcess?.Rpc.Mute(mute);
 
+	public void Framerate(int framerate) => _renderProcess?.Rpc.Framerate(framerate);
+
+	/// <summary>
+	/// "Open Dev Tools": Servo's devtools server (Firefox remote protocol) only starts with
+	/// the engine, so the renderer is restarted with it enabled the first time.
+	/// </summary>
 	public void Debug()
 	{
-		_ = _renderProcess.Rpc?.Debug(RenderGuid);
+		if (_devTools && _renderProcess is not null)
+		{
+			_renderProcess.Rpc.Debug();
+			return;
+		}
+
+		_devTools = true;
+		Restart();
 	}
+
+	#endregion
 
 	public void SetCursor(Cursor cursor)
 	{
@@ -88,8 +224,7 @@ internal class Overlay : IDisposable
 		}
 
 		// Bail if we're not focused or we're typethrough
-		// TODO: Revisit the focus check for UI stuff, might not hold
-		if (!_windowFocused || _overlayConfig.TypeThrough) { return (false, 0); }
+		if (!_windowFocused || _overlayConfig.TypeThrough || _overlayConfig.ClickThrough) { return (false, 0); }
 
 		KeyEventType? eventType = msg switch
 		{
@@ -105,7 +240,7 @@ internal class Overlay : IDisposable
 		// If the event isn't something we're tracking, bail early with no capture
 		if (eventType == null) { return (false, 0); }
 
-		_ = _renderProcess.Rpc?.KeyEvent(RenderGuid, (int)msg, (int)wParam, (int)lParam);
+		_renderProcess?.Rpc.KeyEvent((int)msg, (int)wParam, (int)lParam);
 
 		// We've handled the input, signal. For these message types, `0` signals a capture.
 		return (true, 0);
@@ -113,14 +248,29 @@ internal class Overlay : IDisposable
 
 	public void Render()
 	{
-		if (_overlayConfig.Hidden || _overlayConfig.Disabled || HiddenByCombatFlags() ||
-		    (_overlayConfig.HideInPvP && Services.ClientState.IsPvP))
+		while (_pending.TryDequeue(out Action? action))
+		{
+			action();
+		}
+
+		bool visible = !(_overlayConfig.Hidden || _overlayConfig.Disabled || HiddenByCombatFlags() ||
+		                 (_overlayConfig.HideInPvP && Services.ClientState.IsPvP));
+		if (_created && _sentVisible != visible)
+		{
+			// Hidden overlays keep running (scripts, websockets) but stop painting.
+			_renderProcess?.Rpc.Visibility(visible);
+			_sentVisible = visible;
+		}
+
+		if (!visible)
 		{
 			_mouseInWindow = false;
+			CreateHiddenOverlay();
+			RenderDialog();
 			return;
 		}
 
-		ImGui.SetNextWindowSize(new Vector2(640, 480), ImGuiCond.FirstUseEver);
+		ImGui.SetNextWindowSize(DefaultSize, ImGuiCond.FirstUseEver);
 		ImGui.Begin($"{_overlayConfig.Name}###{_overlayConfig.Guid}", GetWindowFlags());
 
 		if (_overlayConfig.Fullscreen)
@@ -144,41 +294,50 @@ internal class Overlay : IDisposable
 
 		HandleWindowSize();
 
-		// TODO: Browsingway.Renderer can take some time to spin up properly, should add a loading state.
-		if (_textureHandler != null && !_hasRenderError)
+		if (_frame != null && !_failed)
 		{
 			HandleMouseEvent();
 
 			ImGui.PushStyleVar(ImGuiStyleVar.Alpha, _overlayConfig.Opacity / 100f);
-			_textureHandler.Render();
+			_frame.Render();
 			ImGui.PopStyleVar();
+
+			RenderSelectPopup();
 		}
-		else
+		else if (_failed || _frameError != null)
 		{
-			if (_texErrorIcon is not null)
-			{
-				float lineHeight = ImGui.GetTextLineHeight();
-				float size = float.Min(_size.X - lineHeight * 3, _size.Y - lineHeight * 3);
-				ImGui.NewLine();
-				ImGuiHelpers.CenterCursorFor(size);
-				ImGui.Image(_texErrorIcon.GetWrapOrEmpty().Handle, new Vector2(size, size));
-
-				ImGui.PushStyleColor(ImGuiCol.Text, 0xFF0000FF);
-				if (_textureRenderException is not null)
-				{
-					ImGuiHelpers.CenteredText("An error occured while building the browser overlay texture:");
-					ImGuiHelpers.CenteredText(_textureRenderException.ToString());
-				}
-				else
-				{
-					ImGuiHelpers.CenteredText("An error occured while building the browser overlay texture. Check the log for more details.");
-				}
-
-				ImGui.PopStyleColor();
-			}
+			RenderError();
 		}
 
 		ImGui.End();
+		RenderDialog();
+	}
+
+	private void RenderError()
+	{
+		if (_texErrorIcon is null)
+		{
+			return;
+		}
+
+		float lineHeight = ImGui.GetTextLineHeight();
+		float size = float.Max(float.Min(_size.X - lineHeight * 3, _size.Y - lineHeight * 3), lineHeight);
+		ImGui.NewLine();
+		ImGuiHelpers.CenterCursorFor(size);
+		ImGui.Image(_texErrorIcon.GetWrapOrEmpty().Handle, new Vector2(size, size));
+
+		ImGui.PushStyleColor(ImGuiCol.Text, 0xFF0000FF);
+		if (_frameError is not null)
+		{
+			ImGuiHelpers.CenteredText("An error occured while building the browser overlay texture:");
+			ImGuiHelpers.CenteredText(_frameError.Message);
+		}
+		else
+		{
+			ImGuiHelpers.CenteredText("The overlay renderer stopped working. Check the log for more details.");
+		}
+
+		ImGui.PopStyleColor();
 	}
 
 	private ImGuiWindowFlags GetWindowFlags()
@@ -214,25 +373,9 @@ internal class Overlay : IDisposable
 		return flags;
 	}
 
-	public void SetTexture(IntPtr handle)
-	{
-		_resizing = false;
-		_hasRenderError = false;
-
-		SharedTextureHandler? oldTextureHandler = _textureHandler;
-		try
-		{
-			_textureHandler = new SharedTextureHandler(handle);
-		}
-		catch (Exception e) { _textureRenderException = e; }
-
-		if (oldTextureHandler != null) { oldTextureHandler.Dispose(); }
-	}
-
 	private void HandleMouseEvent()
 	{
-		// Render proc won't be ready on first boot
-		// Totally skip mouse handling for click through overlays, as well
+		// Totally skip mouse handling for click through overlays
 		if (_renderProcess == null || _overlayConfig.ClickThrough) { return; }
 
 		ImGuiIOPtr io = ImGui.GetIO();
@@ -242,8 +385,6 @@ internal class Overlay : IDisposable
 		// Generally we want to use IsWindowHovered for hit checking, as it takes z-stacking into account -
 		// but when cursor isn't being actively captured, imgui will always return false - so fall back
 		// so a slightly more naive hover check, just to maintain a bit of flood prevention.
-		// TODO: Need to test how this will handle overlaps... fully transparent _shouldn't_ be accepting
-		//       clicks so shouuulllddd beee fineee???
 		bool hovered = _captureCursor
 			? ImGui.IsWindowHovered()
 			: ImGui.IsMouseHoveringRect(windowPos, windowPos + ImGui.GetWindowSize());
@@ -256,7 +397,13 @@ internal class Overlay : IDisposable
 		float wheelY = io.MouseWheel;
 		if (down.HasFlag(MouseButton.Primary) || down.HasFlag(MouseButton.Secondary) || down.HasFlag(MouseButton.Tertiary))
 		{
-			_windowFocused = _mouseInWindow;
+			_windowFocused = _mouseInWindow && hovered;
+		}
+
+		if (_sentFocus != _windowFocused)
+		{
+			_renderProcess.Rpc.Focus(_windowFocused);
+			_sentFocus = _windowFocused;
 		}
 
 		// If the cursor is outside the window, send a final mouse leave then noop
@@ -265,7 +412,7 @@ internal class Overlay : IDisposable
 			if (_mouseInWindow)
 			{
 				_mouseInWindow = false;
-				_ = _renderProcess.Rpc?.MouseButton(new MouseButtonMessage() {Guid = RenderGuid.ToByteArray(), X = (int)mousePos.X, Y = (int)mousePos.Y, Leaving = true});
+				_renderProcess.Rpc.MouseButton(new MouseButtonMessage { Guid = RenderGuid.ToByteArray(), X = mousePos.X, Y = mousePos.Y, Leaving = true });
 			}
 
 			return;
@@ -288,49 +435,206 @@ internal class Overlay : IDisposable
 
 		if (io.KeyAlt) { modifier |= InputModifier.Alt; }
 
-		// TODO: Either this or the entire handler function should be asynchronous so we're not blocking the entire draw thread
-		_ = _renderProcess.Rpc?.MouseButton(new MouseButtonMessage()
+		// Messages are queued and written by a background task; this never blocks the draw thread.
+		_renderProcess.Rpc.MouseButton(new MouseButtonMessage
 		{
 			Guid = RenderGuid.ToByteArray(),
 			X = mousePos.X,
 			Y = mousePos.Y,
-			Down = down,
-			Double = double_,
-			Up = up,
+			Down = (uint)down,
+			Double = (uint)double_,
+			Up = (uint)up,
 			WheelX = wheelX,
 			WheelY = wheelY,
-			Modifier = modifier
+			Modifier = (byte)modifier
 		});
 	}
 
 	private void HandleWindowSize()
 	{
 		Vector2 currentSize = ImGui.GetWindowContentRegionMax() - ImGui.GetWindowContentRegionMin();
-		if (currentSize == _size || _resizing) { return; }
+		if (currentSize == _size || _resizing || _renderProcess is null) { return; }
 
-		if (_size == Vector2.Zero)
+		if (!_created)
 		{
-			_ = _renderProcess.Rpc?.NewOverlay(new NewOverlayMessage()
-			{
-				Guid = RenderGuid.ToByteArray(),
-				Id = _overlayConfig.Name,
-				Url = _overlayConfig.Url,
-				Width = (int)currentSize.X,
-				Height = (int)currentSize.Y,
-				Zoom = _overlayConfig.Zoom,
-				Framerate = _overlayConfig.Framerate,
-				Muted = _overlayConfig.Muted,
-				CustomCss = _overlayConfig.CustomCss
-			});
+			SendNewOverlay(currentSize, true);
 		}
 		else
 		{
-			_ = _renderProcess.Rpc?.ResizeOverlay(RenderGuid, (int)currentSize.X, (int)currentSize.Y);
+			_renderProcess.Rpc.ResizeOverlay((int)currentSize.X, (int)currentSize.Y);
 		}
 
 		_resizing = true;
 		_size = currentSize;
 	}
+
+	/// <summary>
+	/// Overlays that start hidden (hidden, out of combat, ...) are still created, at a default
+	/// size and not painting, so their scripts run and they are up to date when shown.
+	/// </summary>
+	private void CreateHiddenOverlay()
+	{
+		if (_created || _renderProcess is null || _failed)
+		{
+			return;
+		}
+
+		SendNewOverlay(DefaultSize, false);
+		_size = DefaultSize;
+		_resizing = true;
+	}
+
+	private void SendNewOverlay(Vector2 size, bool visible)
+	{
+		_renderProcess!.Rpc.NewOverlay(new NewOverlayMessage
+		{
+			Guid = RenderGuid.ToByteArray(),
+			Id = _overlayConfig.Name,
+			Url = _overlayConfig.Url,
+			Width = Math.Max(1, (int)size.X),
+			Height = Math.Max(1, (int)size.Y),
+			Zoom = _overlayConfig.Zoom,
+			Framerate = _overlayConfig.Framerate,
+			Muted = _overlayConfig.Muted,
+			CustomCss = _overlayConfig.CustomCss,
+			DpiScale = NativeMethods.DpiScaleForWindow(DxHandler.WindowHandle),
+			Visible = visible
+		});
+		_created = true;
+		_sentVisible = visible;
+	}
+
+	#region select popups and dialogs
+
+	private sealed class PendingSelect(ShowSelectMessage msg)
+	{
+		public readonly ShowSelectMessage Message = msg;
+		public readonly HashSet<int> Selected = new(msg.Selected ?? new List<int>());
+		public bool Opened;
+	}
+
+	private sealed class PendingDialog(ShowDialogMessage msg)
+	{
+		public readonly ShowDialogMessage Message = msg;
+		public string Value = msg.DefaultValue ?? "";
+	}
+
+	private void HideControl(ulong controlId)
+	{
+		if (_select?.Message.ControlId == controlId) _select = null;
+		if (_dialog?.Message.ControlId == controlId) _dialog = null;
+	}
+
+	/// <summary>The popup of a &lt;select&gt;, drawn below the element like a browser would.</summary>
+	private void RenderSelectPopup()
+	{
+		if (_select is not { } select || _renderProcess is null)
+		{
+			return;
+		}
+
+		const string popupId = "##browsingway-select";
+		ShowSelectMessage msg = select.Message;
+		if (!select.Opened)
+		{
+			select.Opened = true;
+			Vector2 origin = ImGui.GetWindowPos() + ImGui.GetWindowContentRegionMin();
+			ImGui.SetNextWindowPos(origin + new Vector2(msg.X, msg.Y + msg.Height), ImGuiCond.Always);
+			ImGui.SetNextWindowSizeConstraints(new Vector2(Math.Max(msg.Width, 50), 0), new Vector2(9999, 400));
+			ImGui.OpenPopup(popupId);
+		}
+
+		if (!ImGui.BeginPopup(popupId))
+		{
+			// Closed by clicking elsewhere / Escape.
+			_renderProcess.Rpc.SelectResult(msg.ControlId, null);
+			_select = null;
+			return;
+		}
+
+		foreach (SelectOption option in msg.Options ?? new List<SelectOption>())
+		{
+			string label = $"{option.Label}##{option.Index}";
+			if (option.IsGroup)
+			{
+				ImGui.TextDisabled(option.Label ?? "");
+				continue;
+			}
+
+			bool selected = select.Selected.Contains(option.Index);
+			if (msg.Multiple)
+			{
+				if (option.Disabled) ImGui.BeginDisabled();
+				if (ImGui.Checkbox(label, ref selected))
+				{
+					if (selected) select.Selected.Add(option.Index);
+					else select.Selected.Remove(option.Index);
+				}
+
+				if (option.Disabled) ImGui.EndDisabled();
+			}
+			else if (ImGui.Selectable(label, selected, option.Disabled ? ImGuiSelectableFlags.Disabled : ImGuiSelectableFlags.None))
+			{
+				_renderProcess.Rpc.SelectResult(msg.ControlId, new List<int> { option.Index });
+				_select = null;
+				ImGui.CloseCurrentPopup();
+			}
+		}
+
+		if (msg.Multiple && ImGui.Button("OK"))
+		{
+			_renderProcess.Rpc.SelectResult(msg.ControlId, select.Selected.ToList());
+			_select = null;
+			ImGui.CloseCurrentPopup();
+		}
+
+		ImGui.EndPopup();
+	}
+
+	/// <summary>alert()/confirm()/prompt(), clearly labelled as coming from the page.</summary>
+	private void RenderDialog()
+	{
+		if (_dialog is not { } dialog || _renderProcess is null)
+		{
+			return;
+		}
+
+		ShowDialogMessage msg = dialog.Message;
+		var viewport = ImGui.GetMainViewport();
+		ImGui.SetNextWindowPos(viewport.Pos + viewport.Size / 2, ImGuiCond.Appearing, new Vector2(0.5f, 0.5f));
+		bool open = true;
+		bool? answer = null;
+		if (ImGui.Begin($"Overlay '{_overlayConfig.Name}' says###browsingway-dialog-{_overlayConfig.Guid}", ref open,
+			    ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.NoSavedSettings))
+		{
+			ImGui.TextDisabled("Message from the web page:");
+			ImGui.PushTextWrapPos(ImGui.GetFontSize() * 30);
+			ImGui.TextWrapped(msg.Message ?? "");
+			ImGui.PopTextWrapPos();
+
+			if (msg.Kind == DialogKind.Prompt)
+			{
+				ImGui.InputText("##value", ref dialog.Value, 4096);
+			}
+
+			if (ImGui.Button("OK")) answer = true;
+			if (msg.Kind != DialogKind.Alert)
+			{
+				ImGui.SameLine();
+				if (ImGui.Button("Cancel")) answer = false;
+			}
+		}
+
+		ImGui.End();
+		if (!open) answer = false;
+		if (answer is { } confirmed)
+		{
+			_renderProcess.Rpc.DialogResult(msg.ControlId, confirmed, msg.Kind == DialogKind.Prompt && confirmed ? dialog.Value : null);
+			_dialog = null;
+		}
+	}
+
+	#endregion
 
 	#region serde
 
@@ -366,11 +670,13 @@ internal class Overlay : IDisposable
 			case Cursor.NResize:
 			case Cursor.SResize:
 			case Cursor.NsResize:
+			case Cursor.RowResize:
 				return ImGuiMouseCursor.ResizeNs;
 
 			case Cursor.EResize:
 			case Cursor.WResize:
 			case Cursor.EwResize:
+			case Cursor.ColResize:
 				return ImGuiMouseCursor.ResizeEw;
 
 			case Cursor.NeResize:
@@ -382,6 +688,14 @@ internal class Overlay : IDisposable
 			case Cursor.SeResize:
 			case Cursor.NwseResize:
 				return ImGuiMouseCursor.ResizeNwse;
+
+			case Cursor.Move:
+			case Cursor.AllScroll:
+				return ImGuiMouseCursor.ResizeAll;
+
+			case Cursor.NotAllowed:
+			case Cursor.NoDrop:
+				return ImGuiMouseCursor.NotAllowed;
 		}
 
 		return ImGuiMouseCursor.Arrow;

@@ -1,11 +1,6 @@
-﻿using Browsingway.Common;
-using Dalamud.Game.Command;
-using Dalamud.Interface.Windowing;
-using Dalamud.IoC;
-using Dalamud.Plugin;
-using Dalamud.Plugin.Services;
 using Dalamud.Bindings.ImGui;
-using System.Diagnostics;
+using Dalamud.Game.Command;
+using Dalamud.Plugin;
 using System.Numerics;
 using System.Reflection;
 
@@ -15,14 +10,12 @@ public class Plugin : IDalamudPlugin
 {
 	private const string _command = "/bw";
 
-	private readonly DependencyManager _dependencyManager;
 	private readonly Dictionary<Guid, Overlay> _overlays = new();
 	private readonly string _pluginConfigDir;
 	private readonly string _pluginDir;
 
-	private RenderProcess? _renderProcess;
-	private ActHandler _actHandler;
-	private Settings? _settings;
+	private readonly ActHandler _actHandler;
+	private readonly Settings _settings;
 	private Services _services;
 
 	public Plugin(IDalamudPluginInterface pluginInterface)
@@ -40,38 +33,6 @@ public class Plugin : IDalamudPlugin
 
 		_actHandler = new ActHandler();
 
-		_dependencyManager = new DependencyManager(_pluginDir, _pluginConfigDir);
-		_dependencyManager.DependenciesReady += (_, _) => DependenciesReady();
-		_dependencyManager.Initialise();
-
-		// Hook up render hook
-		pluginInterface.UiBuilder.Draw += Render;
-	}
-
-	// Required for LivePluginLoader support
-	public string AssemblyLocation { get; } = Assembly.GetExecutingAssembly().Location;
-	public string Name => "Browsingway";
-
-	public void Dispose()
-	{
-		foreach (Overlay overlay in _overlays.Values) { overlay.Dispose(); }
-
-		_overlays.Clear();
-
-		_renderProcess?.Dispose();
-
-		_settings?.Dispose();
-
-		Services.CommandManager.RemoveHandler(_command);
-
-		WndProcHandler.Shutdown();
-		DxHandler.Shutdown();
-
-		_dependencyManager.Dispose();
-	}
-
-	private void DependenciesReady()
-	{
 		// Spin up DX handling from the plugin interface
 		DxHandler.Initialise(Services.PluginInterface);
 
@@ -79,69 +40,46 @@ public class Plugin : IDalamudPlugin
 		WndProcHandler.Initialise(DxHandler.WindowHandle);
 		WndProcHandler.WndProcMessage += OnWndProc;
 
-		// Boot the render process. This has to be done before initialising settings to prevent a
-		// race condition overlays receiving a null reference.
-		int pid = Process.GetCurrentProcess().Id;
-		_renderProcess = new RenderProcess(pid, _pluginDir, _pluginConfigDir, _dependencyManager, Services.PluginLog);
-		_renderProcess.Rpc!.RendererReady += msg =>
-		{
-			if (!msg.HasDxSharedTexturesSupport)
-			{
-				Services.PluginLog.Error("Could not initialize shared textures transport. Browsingway will not work.");
-				return;
-			}
-
-			Services.Framework.RunOnFrameworkThread(() =>
-			{
-				if (_settings is not null)
-				{
-					_settings.HydrateOverlays();
-				}
-			});
-		};
-		_renderProcess.Rpc.SetCursor += msg =>
-		{
-			Services.Framework.RunOnFrameworkThread(() =>
-			{
-				Guid guid = new(msg.Guid.Span);
-				Overlay? overlay = _overlays.Values.FirstOrDefault(overlay => overlay.RenderGuid == guid);
-				overlay?.SetCursor(msg.Cursor);
-			});
-		};
-		_renderProcess.Rpc.UpdateTexture += msg =>
-		{
-			Services.Framework.RunOnFrameworkThread(() =>
-			{
-				Guid guid = new(msg.Guid.Span);
-				if (_overlays.TryGetValue(guid, out Overlay? overlay))
-				{
-					overlay.SetTexture((IntPtr)msg.TextureHandle);
-				}
-				else
-				{
-					Services.PluginLog.Error("Overlay Id not found");
-				}
-			});
-		};
-		_renderProcess.Start();
-
-		// Prep settings
+		// Every overlay starts its own renderer process (Servo), so there is nothing to
+		// download or boot globally any more.
 		_settings = new Settings();
-		if (_settings is not null)
-		{
-			_settings.OverlayAdded += OnOverlayAdded;
-			_settings.OverlayNavigated += OnOverlayNavigated;
-			_settings.OverlayDebugged += OnOverlayDebugged;
-			_settings.OverlayRemoved += OnOverlayRemoved;
-			_settings.OverlayZoomed += OnOverlayZoomed;
-			_settings.OverlayMuted += OnOverlayMuted;
-			_actHandler.AvailabilityChanged += OnActAvailabilityChanged;
-			_settings.OverlayUserCssChanged += OnUserCssChanged;
-		}
+		_settings.OverlayAdded += OnOverlayAdded;
+		_settings.OverlayNavigated += OnOverlayNavigated;
+		_settings.OverlayDebugged += OnOverlayDebugged;
+		_settings.OverlayRemoved += OnOverlayRemoved;
+		_settings.OverlayZoomed += OnOverlayZoomed;
+		_settings.OverlayMuted += OnOverlayMuted;
+		_settings.OverlayUserCssChanged += OnUserCssChanged;
+		_settings.OverlayFramerateChanged += OnOverlayFramerateChanged;
+		_actHandler.AvailabilityChanged += OnActAvailabilityChanged;
+		_settings.HydrateOverlays();
 
 		// Hook up the main BW command
 		Services.CommandManager.AddHandler(_command,
 			new CommandInfo(HandleCommand) {HelpMessage = "Control Browsingway from the chat line! Type '/bw config' or open the settings for more info.", ShowInHelp = true});
+
+		// Hook up render hook
+		pluginInterface.UiBuilder.Draw += Render;
+	}
+
+	// Required for LivePluginLoader support
+	public string AssemblyLocation { get; } = Assembly.GetExecutingAssembly().Location;
+	public string Name => "Browsingway (Servo)";
+
+	public void Dispose()
+	{
+		Services.PluginInterface.UiBuilder.Draw -= Render;
+
+		foreach (Overlay overlay in _overlays.Values) { overlay.Dispose(); }
+
+		_overlays.Clear();
+
+		_settings.Dispose();
+
+		Services.CommandManager.RemoveHandler(_command);
+
+		WndProcHandler.Shutdown();
+		DxHandler.Shutdown();
 	}
 
 	private (bool, long) OnWndProc(WindowsMessage msg, ulong wParam, long lParam)
@@ -154,18 +92,18 @@ public class Plugin : IDalamudPlugin
 
 	private void OnActAvailabilityChanged(object? sender, bool e)
 	{
-		_settings?.OnActAvailabilityChanged(e);
+		_settings.OnActAvailabilityChanged(e);
 	}
 
 	private void OnOverlayAdded(object? sender, InlayConfiguration overlayConfig)
 	{
-		if (_renderProcess is null || _settings is null)
+		if (_overlays.ContainsKey(overlayConfig.Guid))
 		{
 			return;
 		}
 
-		Overlay overlay = new(_renderProcess, overlayConfig, _pluginDir);
-		_overlays.TryAdd(overlayConfig.Guid, overlay);
+		Overlay overlay = new(overlayConfig, _pluginDir, _pluginConfigDir);
+		_overlays.Add(overlayConfig.Guid, overlay);
 	}
 
 	private void OnOverlayNavigated(object? sender, InlayConfiguration config)
@@ -202,18 +140,22 @@ public class Plugin : IDalamudPlugin
 
 	private void OnUserCssChanged(object? sender, InlayConfiguration config)
 	{
-		Overlay overlay = _overlays[config.Guid];
-		overlay.InjectUserCss(config.CustomCss);
+		if (_overlays.TryGetValue(config.Guid, out var overlay))
+			overlay.InjectUserCss(config.CustomCss);
+	}
+
+	private void OnOverlayFramerateChanged(object? sender, InlayConfiguration config)
+	{
+		if (_overlays.TryGetValue(config.Guid, out var overlay))
+			overlay.Framerate(config.Framerate);
 	}
 
 	private void Render()
 	{
-		_dependencyManager.Render();
-		_settings?.Render();
+		_settings.Render();
 
 		ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(0, 0));
 
-		_renderProcess?.EnsureRenderProcessIsAlive();
 		_actHandler.Check();
 
 		foreach (Overlay overlay in _overlays.Values) { overlay.Render(); }
@@ -239,13 +181,13 @@ public class Plugin : IDalamudPlugin
 		switch (args[0])
 		{
 			case "config":
-				_settings?.HandleConfigCommand(subcommandArgs);
+				_settings.HandleConfigCommand(subcommandArgs);
 				break;
 			case "inlay":
-				_settings?.HandleOverlayCommand(subcommandArgs);
+				_settings.HandleOverlayCommand(subcommandArgs);
 				break;
 			case "overlay":
-				_settings?.HandleOverlayCommand(subcommandArgs);
+				_settings.HandleOverlayCommand(subcommandArgs);
 				break;
 			default:
 				Services.Chat.PrintError(

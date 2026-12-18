@@ -44,4 +44,21 @@ internal class NativeMethods
 
 	[DllImport("user32.dll")]
 	private static extern short GetKeyState(int nVirtKey);
+
+	[DllImport("user32.dll")]
+	private static extern uint GetDpiForWindow(IntPtr hWnd);
+
+	/// <summary>Device pixels per CSS pixel for the game window (1.0 at 96 DPI).</summary>
+	public static float DpiScaleForWindow(IntPtr hWnd)
+	{
+		try
+		{
+			uint dpi = GetDpiForWindow(hWnd);
+			return dpi > 0 ? dpi / 96f : 1f;
+		}
+		catch (EntryPointNotFoundException)
+		{
+			return 1f;
+		}
+	}
 }

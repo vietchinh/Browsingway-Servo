@@ -5,6 +5,8 @@ attribute "fs_serializer";
 
 namespace Browsingway.Common.Ipc;
 
+// Envelope for every message on the pipes. Exactly one field is set.
+// Framing on the pipe: u32 little-endian length, then the FlatBuffer.
 table RpcCall(fs_serializer) {
     // Plugin -> Renderer
     NewOverlay: NewOverlayMessage;
@@ -17,9 +19,22 @@ table RpcCall(fs_serializer) {
     RemoveOverlay: RemoveOverlayMessage;
     MouseButton: MouseButtonMessage;
     KeyEvent: KeyEventMessage;
-    
+
     // Renderer -> Plugin
     RendererReady: RendererReadyMessage;
-    UpdateTexture: UpdateTextureMessage;
+    FrameBuffer: FrameBufferMessage;
     SetCursor: SetCursorMessage;
+
+    // Plugin -> Renderer (added for Servo)
+    Framerate: FramerateMessage;
+    Visibility: VisibilityMessage;
+    Focus: FocusMessage;
+    SelectResult: SelectResultMessage;
+    DialogResult: DialogResultMessage;
+
+    // Renderer -> Plugin (added for Servo)
+    ShowSelect: ShowSelectMessage;
+    ShowDialog: ShowDialogMessage;
+    HideControl: HideControlMessage;
+    DevTools: DevToolsMessage;
 }

@@ -1,228 +1,129 @@
 using Browsingway.Common;
 using Browsingway.Common.Ipc;
-using Dalamud.Plugin.Services;
 using System.Diagnostics;
 
 namespace Browsingway;
 
-internal class RenderProcess : IDisposable
+/// <summary>
+/// One browsingway-renderer.exe (Servo) process, hosting exactly one overlay. Processes are
+/// watched through events (pipe EOF / <see cref="Process.Exited"/>), never polled.
+/// </summary>
+internal sealed class RenderProcess : IDisposable
 {
-	public event EventHandler? Crashed;
-	public BrowsingwayRpc? Rpc { get; private set; }
+	private static int _instanceCounter;
 
-	private readonly string _configDir;
-	private readonly DependencyManager _dependencyManager;
+	private readonly Process _process;
+	private int _stopping;
 
-	private readonly string _ipcChannelName;
+	public BrowsingwayRpc Rpc { get; }
+	public bool DevTools { get; }
+	public DateTime StartTime { get; private set; }
 
-	private readonly string _keepAliveHandleName;
-	private readonly int _parentPid;
-	private readonly string _pluginDir;
+	/// <summary>The renderer exited without being asked to (crash). Raised on a thread-pool thread.</summary>
+	public event Action? Exited;
 
-	private DateTime _lastRenderCheck = DateTime.MinValue;
-	private uint _restartCount = 0;
-
-	private const uint _maxRestarts = 5;
-	private const uint _checkDelaySeconds = 1;
-	private const uint _processOkAfterSeconds = 5;
-
-	private Process _process;
-	private bool _running;
-
-	public RenderProcess(int pid,
-		string pluginDir,
-		string configDir,
-		DependencyManager dependencyManager,
-		IPluginLog pluginLog
-	)
+	public RenderProcess(Guid overlay, string pluginDir, string storageDir, bool devTools)
 	{
-		_keepAliveHandleName = $"BrowsingwayRendererKeepAlive{pid}";
-		_ipcChannelName = $"BrowsingwayRendererIpcChannel{pid}";
-		_dependencyManager = dependencyManager;
-		_pluginDir = pluginDir;
-		_configDir = configDir;
-		_parentPid = pid;
+		DevTools = devTools;
+		string pipeName = $"browsingway-{Environment.ProcessId}-{overlay:N}-{Interlocked.Increment(ref _instanceCounter)}";
+		Rpc = new BrowsingwayRpc(pipeName, overlay);
 
-		Rpc = new BrowsingwayRpc(_ipcChannelName);
+		RenderParams renderParams = new()
+		{
+			Guid = overlay.ToByteArray(),
+			PipeToRenderer = Rpc.PipeToRenderer,
+			PipeToPlugin = Rpc.PipeToPlugin,
+			StorageDir = storageDir,
+			DxgiAdapterLuidLow = DxHandler.AdapterLuid.LowPart,
+			DxgiAdapterLuidHigh = DxHandler.AdapterLuid.HighPart,
+			ParentPid = Environment.ProcessId,
+			DevTools = devTools
+		};
 
-		_process = SetupProcess();
-	}
-
-	public void Dispose()
-	{
-		Stop();
-
-		_process.Dispose();
-		Rpc?.Dispose();
+		string rendererDir = Path.Combine(pluginDir, "renderer");
+		_process = new Process
+		{
+			StartInfo = new ProcessStartInfo
+			{
+				FileName = Path.Combine(rendererDir, "browsingway-renderer.exe"),
+				Arguments = RenderParamsSerializer.Serialize(renderParams),
+				WorkingDirectory = rendererDir,
+				UseShellExecute = false,
+				CreateNoWindow = true,
+				RedirectStandardOutput = true,
+				RedirectStandardError = true
+			},
+			EnableRaisingEvents = true
+		};
+		_process.OutputDataReceived += (_, args) => LogLine(args.Data);
+		_process.ErrorDataReceived += (_, args) => LogLine(args.Data);
+		_process.Exited += (_, _) =>
+		{
+			if (Volatile.Read(ref _stopping) == 0)
+			{
+				Exited?.Invoke();
+			}
+		};
 	}
 
 	public void Start()
 	{
-		if (_running)
-		{
-			return;
-		}
-
+		Rpc.Start();
 		_process.Start();
 		_process.BeginOutputReadLine();
 		_process.BeginErrorReadLine();
-
-		_running = true;
+		StartTime = DateTime.Now;
 	}
 
-	private int _restarting = 0; // This needs to be a numeric type for Interlocked.Exchange
+	/// <summary>
+	/// The renderer saves cookies only while shutting down and gives itself 10 s for that
+	/// (SHUTDOWN_GRACE in app.rs); it is killed only if it is still running after this.
+	/// </summary>
+	private const int ShutdownTimeoutMs = 15_000;
 
-	public void EnsureRenderProcessIsAlive()
+	/// <summary>Asks the renderer to shut down (it flushes cookies/localStorage) without blocking the game.</summary>
+	public void Dispose()
 	{
-		if (!_running)
+		if (Interlocked.Exchange(ref _stopping, 1) != 0)
 		{
 			return;
 		}
 
-		// only check every second, reduces stress on the render thread
-		if (DateTime.Now - _lastRenderCheck < TimeSpan.FromSeconds(_checkDelaySeconds))
-		{
-			return;
-		}
-
-		_lastRenderCheck = DateTime.Now;
-
-		if (!HasProcessExited())
-		{
-			// process is still running, reset restart counter if it ran for at least 5 seconds
-			if (_restartCount > 0 && DateTime.Now - _process.StartTime > TimeSpan.FromSeconds(_processOkAfterSeconds))
-			{
-				_restartCount = 0;
-			}
-
-			return;
-		}
-
-		if (_restartCount >= _maxRestarts)
-		{
-			Services.PluginLog.Error("Render process is crashing in a loop - please check the logs. No further restarts will be attempted until Browsingway is restarted.");
-			Stop();
-			Rpc?.Dispose();
-			Rpc = null;
-			OnProcessCrashed();
-			return;
-		}
-
+		Rpc.RemoveOverlay();
 		Task.Run(() =>
 		{
-			if (_hasExited && 0 == Interlocked.Exchange(ref _restarting, 1))
+			try
 			{
-				try
+				if (!_process.HasExited && !_process.WaitForExit(ShutdownTimeoutMs))
 				{
-					// process crashed, restart
-					_restartCount++;
-					Services.PluginLog.Error($"Render process crashed - will restart asap (attempt {_restartCount}/{_maxRestarts}).");
-					_process = SetupProcess();
-					_process.Start();
-					_process.BeginOutputReadLine();
-					_process.BeginErrorReadLine();
-
-					// notify everyone that we have to reinit
-					OnProcessCrashed();
-
-					// reset the process exit flag
-					_hasExited = false;
+					_process.Kill();
 				}
-				catch (Exception e)
-				{
-					Services.PluginLog.Error(e, "Failed to restart render process");
-				}
-				finally
-				{
-					Interlocked.Exchange(ref _restarting, 0);
-				}
+			}
+			catch (InvalidOperationException) { } // never started
+			catch (Exception e) { Services.PluginLog.Warning(e, "Failed to stop render process"); }
+			finally
+			{
+				Rpc.Dispose();
+				_process.Dispose();
 			}
 		});
 	}
 
-	public void Stop()
+	/// <summary>The renderer logs "LEVEL target: message" lines to stderr.</summary>
+	private static void LogLine(string? line)
 	{
-		if (!_running) { return; }
-
-		_running = false;
-
-		// Grab the handle the process is waiting on and open it up
-		EventWaitHandle handle = new(false, EventResetMode.ManualReset, _keepAliveHandleName);
-		handle.Set();
-		handle.Dispose();
-
-		// Give the process a sec to gracefully shut down, then kill it
-		_process.WaitForExit(1000);
-		try { _process.Kill(); }
-		catch (InvalidOperationException) { }
-	}
-
-	private bool _hasExited = false;
-	private int _checkingExited = 0; // This needs to be a numeric type for Interlocked.Exchange
-
-	private bool HasProcessExited()
-	{
-		// Process.HasExited can be an expensive call (on some systems?), so it's
-		// offloaded to a Task, here. This could be related to Riot's Vanguard
-		// kernel anti-cheat. The performance bottleneck occurs in ntdll, so this
-		// is difficult to isolate and debug.
-		Task.Run(() =>
+		if (string.IsNullOrWhiteSpace(line))
 		{
-			if (!_hasExited && 0 == Interlocked.Exchange(ref _checkingExited, 1))
-			{
-				try
-				{
-					_hasExited = _process.HasExited;
-				}
-				catch (Exception e)
-				{
-					Services.PluginLog.Error(e, "Failed to get process exit status");
-				}
-				finally
-				{
-					Interlocked.Exchange(ref _checkingExited, 0);
-				}
-			}
-		});
+			return;
+		}
 
-		return _hasExited;
-	}
-
-	private Process SetupProcess()
-	{
-		string cefAssemblyDir = _dependencyManager.GetDependencyPathFor("cef");
-
-		RenderParams processArgs = new()
-		{
-			ParentPid = _parentPid,
-			DalamudAssemblyDir = Path.GetDirectoryName(typeof(IPluginLog).Assembly.Location)!,
-			CefAssemblyDir = cefAssemblyDir,
-			CefCacheDir = Path.Combine(_configDir, "cef-cache"),
-			DxgiAdapterLuidLow = DxHandler.AdapterLuid.LowPart,
-			DxgiAdapterLuidHigh = DxHandler.AdapterLuid.HighPart,
-			KeepAliveHandleName = _keepAliveHandleName,
-			IpcChannelName = _ipcChannelName
-		};
-
-		Process process = new();
-		process.StartInfo = new ProcessStartInfo
-		{
-			FileName = Path.Combine(_pluginDir, "renderer", "Browsingway.Renderer.exe"),
-			Arguments = RenderParamsSerializer.Serialize(processArgs),
-			UseShellExecute = false,
-			CreateNoWindow = true,
-			RedirectStandardOutput = true,
-			RedirectStandardError = true
-		};
-
-		process.OutputDataReceived += (_, args) => Services.PluginLog.Info($"[Render]: {args.Data}");
-		process.ErrorDataReceived += (_, args) => Services.PluginLog.Error($"[Render]: {args.Data}");
-
-		return process;
-	}
-
-	private void OnProcessCrashed()
-	{
-		Crashed?.Invoke(this, EventArgs.Empty);
+		if (line.StartsWith("ERROR ", StringComparison.Ordinal))
+			Services.PluginLog.Error($"[Render] {line[6..]}");
+		else if (line.StartsWith("WARN ", StringComparison.Ordinal))
+			Services.PluginLog.Warning($"[Render] {line[5..]}");
+		else if (line.StartsWith("INFO ", StringComparison.Ordinal))
+			Services.PluginLog.Info($"[Render] {line[5..]}");
+		else
+			Services.PluginLog.Debug($"[Render] {line}");
 	}
 }
