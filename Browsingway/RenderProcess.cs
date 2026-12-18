@@ -10,8 +10,6 @@ namespace Browsingway;
 /// </summary>
 internal sealed class RenderProcess : IDisposable
 {
-	private static int _instanceCounter;
-
 	private readonly Process _process;
 	private int _stopping;
 
@@ -25,7 +23,9 @@ internal sealed class RenderProcess : IDisposable
 	public RenderProcess(Guid overlay, string pluginDir, string storageDir, bool devTools)
 	{
 		DevTools = devTools;
-		string pipeName = $"browsingway-{Environment.ProcessId}-{overlay:N}-{Interlocked.Increment(ref _instanceCounter)}";
+		// Unique per instance: a renderer that is still shutting down keeps its pipes open, also
+		// across a plugin reload (where a static counter would start over).
+		string pipeName = $"browsingway-{Environment.ProcessId}-{overlay:N}-{Guid.NewGuid():N}";
 		Rpc = new BrowsingwayRpc(pipeName, overlay);
 
 		RenderParams renderParams = new()

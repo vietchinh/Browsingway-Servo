@@ -17,6 +17,8 @@ internal sealed class Overlay : IDisposable
 	private const int MaxRestarts = 5;
 	private static readonly TimeSpan HealthyAfter = TimeSpan.FromSeconds(5);
 	private static readonly Vector2 DefaultSize = new(640, 480);
+	private static readonly TimeSpan ResizeTimeout = TimeSpan.FromSeconds(2);
+	private const int MaxTextureSize = 16384;
 
 	private readonly InlayConfiguration _overlayConfig;
 	private readonly string _pluginDir;
@@ -34,8 +36,11 @@ internal sealed class Overlay : IDisposable
 	private bool _devTools;
 
 	private bool _created;
-	private bool _resizing;
 	private Vector2 _size;
+	// The renderer answers a resize with a new FrameBuffer. It does not when the size it ends up
+	// with is unchanged or the resize failed, so a resize also counts as answered after a while.
+	private (int Width, int Height) _sentSize;
+	private DateTime? _resizeSentAt;
 	private bool? _sentVisible;
 	private bool? _sentFocus;
 
@@ -68,25 +73,18 @@ internal sealed class Overlay : IDisposable
 
 	private void StartRenderer()
 	{
-		RenderProcess process = new(_overlayConfig.Guid, _pluginDir, _storageDir, _devTools);
-		process.Rpc.RendererReady += msg => _pending.Enqueue(() => OnRendererReady(process, msg));
-		process.Rpc.FrameBuffer += msg => _pending.Enqueue(() => OnFrameBuffer(process, msg));
-		process.Rpc.SetCursor += msg => _pending.Enqueue(() => SetCursor(msg.Cursor));
-		process.Rpc.ShowSelect += msg => _pending.Enqueue(() => _select = new PendingSelect(msg));
-		process.Rpc.ShowDialog += msg => _pending.Enqueue(() => _dialog = new PendingDialog(msg));
-		process.Rpc.HideControl += msg => _pending.Enqueue(() => HideControl(msg.ControlId));
-		process.Rpc.DevTools += msg => _pending.Enqueue(() => OnDevTools(msg.Port));
-		process.Exited += () => _pending.Enqueue(() => OnRendererExited(process));
-
-		_renderProcess = process;
 		_created = false;
-		_resizing = false;
 		_size = Vector2.Zero;
+		_sentSize = default;
+		_resizeSentAt = null;
 		_sentVisible = null;
 		_sentFocus = null;
 		_captureCursor = true;
 		try
 		{
+			RenderProcess process = new(_overlayConfig.Guid, _pluginDir, _storageDir, _devTools);
+			Subscribe(process);
+			_renderProcess = process;
 			process.Start();
 		}
 		catch (Exception e)
@@ -95,6 +93,27 @@ internal sealed class Overlay : IDisposable
 			_frameError = e;
 			_failed = true;
 		}
+	}
+
+	/// <summary>
+	/// Renderer events are applied on the framework thread, and only while that process is still
+	/// the current one: a renderer being replaced keeps talking until it has exited.
+	/// </summary>
+	private void Subscribe(RenderProcess process)
+	{
+		Action<T> Current<T>(Action<T> apply) => msg => _pending.Enqueue(() =>
+		{
+			if (process == _renderProcess) apply(msg);
+		});
+
+		process.Rpc.RendererReady += Current<RendererReadyMessage>(_ => Services.PluginLog.Info($"Renderer for '{_overlayConfig.Name}' ready"));
+		process.Rpc.FrameBuffer += Current<FrameBufferMessage>(OnFrameBuffer);
+		process.Rpc.SetCursor += Current<SetCursorMessage>(msg => SetCursor(msg.Cursor));
+		process.Rpc.ShowSelect += Current<ShowSelectMessage>(msg => _select = new PendingSelect(msg));
+		process.Rpc.ShowDialog += Current<ShowDialogMessage>(msg => _dialog = new PendingDialog(msg));
+		process.Rpc.HideControl += Current<HideControlMessage>(msg => HideControl(msg.ControlId));
+		process.Rpc.DevTools += Current<DevToolsMessage>(msg => OnDevTools(msg.Port));
+		process.Exited += () => Current<RenderProcess>(OnRendererExited)(process);
 	}
 
 	private void StopRenderer()
@@ -117,15 +136,8 @@ internal sealed class Overlay : IDisposable
 		StartRenderer();
 	}
 
-	private void OnRendererReady(RenderProcess process, RendererReadyMessage msg)
-	{
-		if (process != _renderProcess) return;
-		Services.PluginLog.Info($"Renderer for '{_overlayConfig.Name}' ready");
-	}
-
 	private void OnRendererExited(RenderProcess process)
 	{
-		if (process != _renderProcess) return;
 		bool wasHealthy = DateTime.Now - process.StartTime > HealthyAfter;
 		_restartCount = wasHealthy ? 1 : _restartCount + 1;
 		StopRenderer();
@@ -140,10 +152,9 @@ internal sealed class Overlay : IDisposable
 		StartRenderer();
 	}
 
-	private void OnFrameBuffer(RenderProcess process, FrameBufferMessage msg)
+	private void OnFrameBuffer(FrameBufferMessage msg)
 	{
-		if (process != _renderProcess) return;
-		_resizing = false;
+		_resizeSentAt = null;
 		FrameSource? old = _frame;
 		try
 		{
@@ -453,20 +464,29 @@ internal sealed class Overlay : IDisposable
 	private void HandleWindowSize()
 	{
 		Vector2 currentSize = ImGui.GetWindowContentRegionMax() - ImGui.GetWindowContentRegionMin();
-		if (currentSize == _size || _resizing || _renderProcess is null) { return; }
+		if (currentSize == _size || ResizePending() || _renderProcess is null) { return; }
 
+		_size = currentSize;
 		if (!_created)
 		{
 			SendNewOverlay(currentSize, true);
-		}
-		else
-		{
-			_renderProcess.Rpc.ResizeOverlay((int)currentSize.X, (int)currentSize.Y);
+			return;
 		}
 
-		_resizing = true;
-		_size = currentSize;
+		(int Width, int Height) size = RendererSize(currentSize);
+		if (size != _sentSize)
+		{
+			_renderProcess.Rpc.ResizeOverlay(size.Width, size.Height);
+			_sentSize = size;
+			_resizeSentAt = DateTime.Now;
+		}
 	}
+
+	/// <summary>The size the renderer will use: whole pixels, clamped like clamp_size in frame.rs.</summary>
+	private static (int Width, int Height) RendererSize(Vector2 size) =>
+		(Math.Clamp((int)size.X, 1, MaxTextureSize), Math.Clamp((int)size.Y, 1, MaxTextureSize));
+
+	private bool ResizePending() => _resizeSentAt is { } sentAt && DateTime.Now - sentAt < ResizeTimeout;
 
 	/// <summary>
 	/// Overlays that start hidden (hidden, out of combat, ...) are still created, at a default
@@ -481,7 +501,6 @@ internal sealed class Overlay : IDisposable
 
 		SendNewOverlay(DefaultSize, false);
 		_size = DefaultSize;
-		_resizing = true;
 	}
 
 	private void SendNewOverlay(Vector2 size, bool visible)
@@ -491,8 +510,8 @@ internal sealed class Overlay : IDisposable
 			Guid = RenderGuid.ToByteArray(),
 			Id = _overlayConfig.Name,
 			Url = _overlayConfig.Url,
-			Width = Math.Max(1, (int)size.X),
-			Height = Math.Max(1, (int)size.Y),
+			Width = RendererSize(size).Width,
+			Height = RendererSize(size).Height,
 			Zoom = _overlayConfig.Zoom,
 			Framerate = _overlayConfig.Framerate,
 			Muted = _overlayConfig.Muted,
@@ -501,6 +520,8 @@ internal sealed class Overlay : IDisposable
 			Visible = visible
 		});
 		_created = true;
+		_sentSize = RendererSize(size);
+		_resizeSentAt = DateTime.Now;
 		_sentVisible = visible;
 	}
 

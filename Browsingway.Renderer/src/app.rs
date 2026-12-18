@@ -40,8 +40,8 @@ pub enum Event {
     Disconnected,
     /// Servo has work to do (`EventLoopWaker`).
     Wake,
-    /// A non-looping sound finished.
-    AudioEnded(u32),
+    /// A non-looping sound finished (element id, token of the play that started it).
+    AudioEnded { id: String, token: u32 },
 }
 
 /// What Servo told the delegate, handled after `spin_event_loop` returns.
@@ -195,6 +195,9 @@ pub fn run(params: RenderParams) -> Result<(), String> {
     let outbox = ipc::connect(&params.pipe_to_renderer, &params.pipe_to_plugin, events.clone())
         .map_err(|e| format!("cannot open the plugin pipes: {e}"))?;
 
+    // Held until the process exits: Servo keeps its profile (cookies, caches) in this directory.
+    let _storage = lock_storage(Path::new(&params.storage_dir))?;
+
     let luid = (params.dxgi_adapter_luid_high != 0 || params.dxgi_adapter_luid_low != 0)
         .then_some((params.dxgi_adapter_luid_high, params.dxgi_adapter_luid_low));
     let device = Rc::new(AngleDevice::new(luid, shader_cache_dir(&params.storage_dir)).map_err(|e| format!("cannot create the D3D11/ANGLE device: {e}"))?);
@@ -235,6 +238,34 @@ pub fn run(params: RenderParams) -> Result<(), String> {
     });
     drop(app);
     result
+}
+
+/// The plugin replaces a renderer (restart, dev tools, plugin reload) without waiting for the old
+/// one, which still saves its cookies into the same profile for up to SHUTDOWN_GRACE (and is
+/// killed 15 s after being asked to stop). Waits until no other renderer holds the profile.
+fn lock_storage(storage: &Path) -> Result<std::fs::File, String> {
+    const WAIT: Duration = Duration::from_secs(20);
+    std::fs::create_dir_all(storage).map_err(|e| format!("cannot create {}: {e}", storage.display()))?;
+    let path = storage.join("renderer.lock");
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let deadline = Instant::now() + WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(format!("{} is still used by another renderer", storage.display()));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(format!("cannot lock {}: {error}", path.display())),
+        }
+    }
 }
 
 /// ANGLE's compiled-program cache, shared by all overlays: `<storage>/shader-cache/<build>`,
@@ -289,6 +320,11 @@ fn build_servo(params: &RenderParams, events: Sender<Event>) -> Result<Servo, St
         .build())
 }
 
+/// `text` as a JavaScript string literal.
+fn js_string(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_owned())
+}
+
 /// Accepts what users type into the URL box ("localhost:8080/x" included).
 fn parse_url(text: &str) -> Url {
     let text = text.trim();
@@ -316,7 +352,7 @@ impl App {
                     Event::Message(call) => self.handle_call(*call),
                     Event::Disconnected => self.exit = Some(Ok(())),
                     Event::Wake => {}
-                    Event::AudioEnded(id) => self.audio_ended(id),
+                    Event::AudioEnded { id, token } => self.audio_ended(&id, token),
                 }
             }
             if let Some(result) = self.exit.take() {
@@ -531,6 +567,10 @@ impl App {
                 // with `Cursor::Pointer` without notifying, so tracking events alone is not enough.
                 PageEvent::Cursor => self.update_cursor(),
                 PageEvent::LoadStatus(status) => {
+                    // A new document: the sounds of the old one have no element left to stop them.
+                    if status == LoadStatus::Started {
+                        self.audio.stop_all();
+                    }
                     if let Some(overlay) = self.overlay.as_ref()
                         && matches!(status, LoadStatus::HeadParsed | LoadStatus::Complete)
                         && !overlay.css.is_empty()
@@ -549,7 +589,10 @@ impl App {
                     }
                 }
                 PageEvent::Console(level, message) => match audio::parse(&message) {
-                    Some(Ok(command)) => self.audio.handle(command),
+                    Some(Ok(command)) => {
+                        let evicted = self.audio.handle(command);
+                        self.call_audio_shim(evicted.iter().map(|src| format!("evicted({})", js_string(src))));
+                    }
                     Some(Err(error)) => log::warn!("bad audio bridge message: {error}"),
                     None => log::log!(target: "console", console_log_level(level), "{message}"),
                 },
@@ -597,12 +640,16 @@ impl App {
         }
     }
 
-    fn audio_ended(&mut self, id: u32) {
-        self.audio.forget(id);
-        if let Some(overlay) = self.overlay.as_ref() {
-            overlay
-                .webview
-                .evaluate_javascript(format!("window.__browsingwayAudio && window.__browsingwayAudio.ended({id})"), |_| {});
+    fn audio_ended(&mut self, id: &str, token: u32) {
+        self.audio.forget(id, token);
+        self.call_audio_shim([format!("ended({}, {token})", js_string(id))]);
+    }
+
+    /// Calls `window.__browsingwayAudio.<call>` in the page for each call.
+    fn call_audio_shim(&self, calls: impl IntoIterator<Item = String>) {
+        let Some(overlay) = self.overlay.as_ref() else { return };
+        for call in calls {
+            overlay.webview.evaluate_javascript(format!("window.__browsingwayAudio && window.__browsingwayAudio.{call}"), |_| {});
         }
     }
 }

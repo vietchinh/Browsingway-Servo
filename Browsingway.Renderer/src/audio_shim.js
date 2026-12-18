@@ -4,7 +4,12 @@
 // play()/pause()/volume/muted/loop of HTMLAudioElement, fetches the sound with the page's
 // own fetch() (so cookies/CORS behave as usual) and hands the bytes to the renderer
 // process through a marked console message; the renderer decodes and plays them with
-// rodio. When playback ends the renderer calls window.__browsingwayAudio.ended(id).
+// rodio. When playback ends the renderer calls window.__browsingwayAudio.ended(id, token);
+// when it drops a loaded file to save memory it calls evicted(src).
+//
+// Element ids carry a random per-document prefix, so the renderer never confuses elements of
+// different documents (each frame and each reload runs its own copy of this script). Every
+// play() gets a new token, so an "ended" that crosses a newer play() is ignored.
 (() => {
   if (window.__browsingwayAudio) return;
   const MARK = "\u0001browsingway-audio:";
@@ -12,7 +17,9 @@
   const send = (msg) => debug("%s", MARK + JSON.stringify(msg));
   const loaded = new Map(); // src -> Promise<void>
   const elements = new Map(); // id -> element
+  const documentKey = Math.random().toString(36).slice(2, 10);
   let nextId = 1;
+  let nextToken = 1;
 
   const toBase64 = (buffer) => {
     const bytes = new Uint8Array(buffer);
@@ -38,7 +45,7 @@
 
   const state = (el) => {
     if (!el.__bw) {
-      el.__bw = { id: nextId++, paused: true, volume: 1, muted: false, loop: false };
+      el.__bw = { id: documentKey + "-" + nextId++, token: 0, paused: true, restart: false, volume: 1, muted: false, loop: false };
       elements.set(el.__bw.id, el);
     }
     return el.__bw;
@@ -66,7 +73,9 @@
       return load(absolute).then(
         () => {
           if (s.paused) return;
-          send({ op: "play", id: s.id, src: absolute, volume: effectiveVolume(s), loop: s.loop });
+          s.token = nextToken++;
+          send({ op: "play", id: s.id, token: s.token, src: absolute, volume: effectiveVolume(s), loop: s.loop, restart: s.restart });
+          s.restart = false;
           fire(this, "playing");
         },
         (error) => {
@@ -104,6 +113,18 @@
       fire(this, "volumechange");
     },
   });
+  // Only rewinding is supported (the usual pause(); currentTime = 0; play() restart): the next
+  // play() starts over instead of resuming. Reading keeps the native value.
+  const nativeCurrentTime = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "currentTime");
+  define("currentTime", {
+    get() { return nativeCurrentTime ? nativeCurrentTime.get.call(this) : 0; },
+    set(value) {
+      if (Number(value) !== 0) return;
+      const s = state(this);
+      s.restart = true;
+      if (!s.paused) this.play();
+    },
+  });
   define("loop", {
     get() { return state(this).loop; },
     set(value) { state(this).loop = !!value; },
@@ -111,11 +132,14 @@
 
   Object.defineProperty(window, "__browsingwayAudio", {
     value: Object.freeze({
-      ended(id) {
+      ended(id, token) {
         const el = elements.get(id);
-        if (!el) return;
+        if (!el || el.__bw.token !== token) return;
         el.__bw.paused = true;
         fire(el, "ended");
+      },
+      evicted(src) {
+        loaded.delete(src);
       },
     }),
   });

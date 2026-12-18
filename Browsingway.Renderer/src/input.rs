@@ -169,13 +169,13 @@ impl KeyTranslator {
         }
     }
 
-    /// A printable key whose WM_CHAR never came (e.g. a dead key): report it unidentified.
+    /// A printable key whose WM_CHAR never came (e.g. a dead key): report it unidentified, and
+    /// remember it as held, so its WM_KEYUP reports the matching keyup.
     fn flush_pending(&mut self) -> Vec<KeyboardEvent> {
-        self.pending_down
-            .take()
-            .map(|(_, code, repeat)| self.event(KeyState::Down, Key::Named(NamedKey::Unidentified), code, repeat))
-            .into_iter()
-            .collect()
+        let Some((vk, code, repeat)) = self.pending_down.take() else { return Vec::new() };
+        let key = Key::Named(NamedKey::Unidentified);
+        self.held.insert(vk, (key.clone(), code));
+        vec![self.event(KeyState::Down, key, code, repeat)]
     }
 
     fn update_modifiers(&mut self, vk: u32, down: bool) {
@@ -405,6 +405,18 @@ mod tests {
         assert_eq!(summary(&down), vec![(KeyState::Down, "a".into(), Code::KeyA)]);
         let up = t.translate(WM_KEYUP, 0x41, lp(0x1E, false, true));
         assert_eq!(summary(&up), vec![(KeyState::Up, "a".into(), Code::KeyA)]);
+    }
+
+    #[test]
+    fn dead_key_without_character_gets_its_keyup() {
+        // German layout: ^ (VK_OEM_5, scan code 0x29) is a dead key; WM_CHAR only follows the next key.
+        let mut t = KeyTranslator::default();
+        assert!(t.translate(WM_KEYDOWN, 0xDC, lp(0x29, false, false)).is_empty());
+        let up = t.translate(WM_KEYUP, 0xDC, lp(0x29, false, true));
+        assert_eq!(
+            summary(&up),
+            vec![(KeyState::Down, "Unidentified".into(), Code::Backquote), (KeyState::Up, "Unidentified".into(), Code::Backquote)]
+        );
     }
 
     #[test]
