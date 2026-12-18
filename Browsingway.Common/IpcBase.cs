@@ -23,7 +23,7 @@ public class IpcBase : IDisposable
 
 	private readonly NamedPipeServerStream _toRenderer;
 	private readonly NamedPipeServerStream _fromRenderer;
-	private readonly Channel<byte[]> _outgoing = Channel.CreateUnbounded<byte[]>(new UnboundedChannelOptions { SingleReader = true });
+	private readonly Channel<ReadOnlyMemory<byte>> _outgoing = Channel.CreateUnbounded<ReadOnlyMemory<byte>>(new UnboundedChannelOptions { SingleReader = true });
 	private readonly CancellationTokenSource _cancel = new();
 	private int _disposed;
 
@@ -43,12 +43,11 @@ public class IpcBase : IDisposable
 
 	protected void SendCall(RpcCall call)
 	{
-		byte[] body = new byte[RpcCall.Serializer.GetMaxSize(call)];
-		int length = RpcCall.Serializer.Write(body, call);
-		byte[] frame = new byte[length + 4];
+		// One buffer per message: the length prefix, then the FlatBuffer written in place.
+		byte[] frame = new byte[4 + RpcCall.Serializer.GetMaxSize(call)];
+		int length = RpcCall.Serializer.Write(frame.AsSpan(4), call);
 		BinaryPrimitives.WriteInt32LittleEndian(frame, length);
-		Buffer.BlockCopy(body, 0, frame, 4, length);
-		_outgoing.Writer.TryWrite(frame);
+		_outgoing.Writer.TryWrite(frame.AsMemory(0, 4 + length));
 	}
 
 	protected virtual void HandleCall(RpcCall call)
@@ -60,7 +59,7 @@ public class IpcBase : IDisposable
 		try
 		{
 			await _toRenderer.WaitForConnectionAsync(_cancel.Token);
-			await foreach (byte[] frame in _outgoing.Reader.ReadAllAsync(_cancel.Token))
+			await foreach (ReadOnlyMemory<byte> frame in _outgoing.Reader.ReadAllAsync(_cancel.Token))
 			{
 				await _toRenderer.WriteAsync(frame, _cancel.Token);
 				await _toRenderer.FlushAsync(_cancel.Token);

@@ -248,13 +248,15 @@ pub fn run(params: RenderParams) -> Result<(), String> {
     let outbox = ipc::connect(&to_renderer, &to_plugin, events.clone())
         .map_err(|e| format!("cannot open the plugin pipes: {e}"))?;
 
-    // Held until the process exits: Servo keeps its profile (cookies, caches) in this directory.
-    let _storage = lock_storage(Path::new(&params.storage_dir))?;
-
+    // The device does not touch the profile, so it is created while an old renderer may still
+    // be saving into it.
     let luid = (params.dxgi_adapter_luid_high != 0 || params.dxgi_adapter_luid_low != 0)
         .then_some((params.dxgi_adapter_luid_high, params.dxgi_adapter_luid_low));
     let device = Rc::new(AngleDevice::new(luid, shader_cache_dir(&params.storage_dir)).map_err(|e| format!("cannot create the D3D11/ANGLE device: {e}"))?);
     log::info!("Overlay {guid}: rendering with ANGLE on {}", device.adapter_name());
+
+    // Held until the process exits: Servo keeps its profile (cookies, caches) in this directory.
+    let _storage = lock_storage(Path::new(&params.storage_dir))?;
 
     // Servo's networking uses rustls; pick its crypto provider explicitly.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -552,8 +554,8 @@ impl App {
     /// cached per (position, frame).
     fn update_cursor(&mut self) {
         let Some(overlay) = self.overlay.as_mut() else { return };
-        let Some((x, y)) = overlay.mouse else { return };
-        let position = (x.max(0.0) as u32, y.max(0.0) as u32);
+        let Some(mouse) = overlay.mouse else { return };
+        let position = pixel(mouse);
         let frame = overlay.frame.frames_presented();
         let cached = overlay.hit_test.filter(|hit| hit.position == position && hit.frame == frame);
         let transparent = cached.map_or_else(
@@ -647,7 +649,14 @@ impl App {
             overlay.needs_paint = false;
             overlay.last_paint = Some(now);
             overlay.webview.paint();
+            // Hit test the new frame before handing it over, so update_cursor needs no readback.
+            let hit = overlay.mouse.map(pixel).map(|position| {
+                (position, overlay.frame.painted_alpha_at(position.0, position.1) == Some(0))
+            });
             overlay.frame.present();
+            if let Some((position, transparent)) = hit {
+                overlay.hit_test = Some(HitTest { position, frame: overlay.frame.frames_presented(), transparent });
+            }
             self.update_cursor();
         }
     }
@@ -673,6 +682,11 @@ fn console_log_level(level: ConsoleLogLevel) -> log::Level {
         log::Level::Warn => log::Level::Warn,
         _ => log::Level::Debug,
     }
+}
+
+/// The overlay pixel under a mouse position.
+fn pixel((x, y): (f32, f32)) -> (u32, u32) {
+    (x.max(0.0) as u32, y.max(0.0) as u32)
 }
 
 /// A size from the plugin (whole pixels, at least 1x1).

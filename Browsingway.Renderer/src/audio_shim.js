@@ -16,7 +16,7 @@
   const debug = console.debug.bind(console);
   const send = (msg) => debug("%s", MARK + JSON.stringify(msg));
   const loaded = new Map(); // src -> Promise<void>
-  const elements = new Map(); // id -> element
+  const elements = new Map(); // id -> element, while it plays (the renderer reports its end)
   const documentKey = Math.random().toString(36).slice(2, 10);
   let nextId = 1;
   let nextToken = 1;
@@ -46,7 +46,6 @@
   const state = (el) => {
     if (!el.__bw) {
       el.__bw = { id: documentKey + "-" + nextId++, token: 0, paused: true, restart: false, volume: 1, muted: false, loop: false };
-      elements.set(el.__bw.id, el);
     }
     return el.__bw;
   };
@@ -74,6 +73,7 @@
         () => {
           if (s.paused) return;
           s.token = nextToken++;
+          elements.set(s.id, this);
           send({ op: "play", id: s.id, token: s.token, src: absolute, volume: effectiveVolume(s), loop: s.loop, restart: s.restart });
           s.restart = false;
           fire(this, "playing");
@@ -135,6 +135,7 @@
       ended(id, token) {
         const el = elements.get(id);
         if (!el || el.__bw.token !== token) return;
+        elements.delete(id);
         el.__bw.paused = true;
         fire(el, "ended");
       },

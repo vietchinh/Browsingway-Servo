@@ -217,13 +217,24 @@ impl FrameContext {
 
     /// Alpha of the last presented frame at `(x, y)` in overlay pixels, for click-through.
     pub fn alpha_at(&self, x: u32, y: u32) -> Option<u8> {
+        let published = self.channel.borrow().published()?;
+        self.read_alpha(Some(published), x, y)
+    }
+
+    /// Alpha of the frame just painted and not yet presented. Read right before `present`, it
+    /// costs no extra GPU wait: `present` has to wait for that frame anyway.
+    pub fn painted_alpha_at(&self, x: u32, y: u32) -> Option<u8> {
+        let alpha = self.read_alpha(None, x, y);
+        let _ = self.bind_targets();
+        alpha
+    }
+
+    fn read_alpha(&self, slot: Option<usize>, x: u32, y: u32) -> Option<u8> {
         let size = self.size.get();
         if x >= size.width || y >= size.height {
             return None;
         }
-        // Read one pixel of the last presented texture.
-        let published = self.channel.borrow().published()?;
-        self.bind(Some(published)).ok()?;
+        self.bind(slot).ok()?;
         self.gleam.bind_framebuffer(gl::FRAMEBUFFER, 0);
         let pixel = self.gleam.read_pixels(x as i32, (size.height - 1 - y) as i32, 1, 1, gl::RGBA, gl::UNSIGNED_BYTE);
         pixel.get(3).copied()

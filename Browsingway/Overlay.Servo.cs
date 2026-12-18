@@ -218,6 +218,9 @@ internal partial class Overlay
 	private sealed class PendingSelect(ShowSelectMessage msg)
 	{
 		public readonly ShowSelectMessage Message = msg;
+		public readonly IList<SelectOption> Options = msg.Options ?? [];
+		// ImGui labels, built once instead of every frame the popup is open.
+		public readonly string[] Labels = (msg.Options ?? []).Select(option => $"{option.Label}##{option.Index}").ToArray();
 		public readonly HashSet<int> Selected = new(msg.Selected ?? new List<int>());
 		public bool Opened;
 	}
@@ -260,9 +263,10 @@ internal partial class Overlay
 			return;
 		}
 
-		foreach (SelectOption option in msg.Options ?? new List<SelectOption>())
+		for (int i = 0; i < select.Options.Count; i++)
 		{
-			string label = $"{option.Label}##{option.Index}";
+			SelectOption option = select.Options[i];
+			string label = select.Labels[i];
 			if (option.IsGroup)
 			{
 				ImGui.TextDisabled(option.Label ?? "");

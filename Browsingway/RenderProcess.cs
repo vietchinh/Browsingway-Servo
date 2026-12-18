@@ -68,13 +68,34 @@ internal sealed class RenderProcess : IDisposable
 		};
 	}
 
+	/// <summary>
+	/// Opens the pipes (messages queue until the renderer connects) and starts the process on a
+	/// thread-pool thread: creating a process takes milliseconds the game's draw thread should not
+	/// spend. A start that fails is reported like a crash, through <see cref="Exited"/>.
+	/// </summary>
 	public void Start()
 	{
 		Rpc.Start();
-		_process.Start();
-		_process.BeginOutputReadLine();
-		_process.BeginErrorReadLine();
 		StartTime = DateTime.Now;
+		Task.Run(() =>
+		{
+			if (Volatile.Read(ref _stopping) != 0)
+			{
+				return;
+			}
+
+			try
+			{
+				_process.Start();
+				_process.BeginOutputReadLine();
+				_process.BeginErrorReadLine();
+			}
+			catch (Exception e)
+			{
+				Services.PluginLog.Error(e, "Could not start browsingway-renderer.exe");
+				Exited?.Invoke();
+			}
+		});
 	}
 
 	/// <summary>
