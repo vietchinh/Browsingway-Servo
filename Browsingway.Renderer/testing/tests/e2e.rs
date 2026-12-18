@@ -530,6 +530,22 @@ fn serve(body: &'static str) -> String {
 }
 
 #[test]
+fn element_animate_runs_and_finishes() {
+    // Servo has no Element.animate(); overlays wait for its "finish" (mopimopi hides faded-out
+    // elements then). The square turns blue on "finish", at full opacity again (fill: none).
+    let url = serve(
+        "<body style='margin:0'><div id=d style='width:40px;height:40px;background:rgb(255,0,0)'></div><script>\
+         const d = document.getElementById('d');\
+         d.animate([{ opacity: 1 }, { opacity: 0.2 }], 300)\
+          .addEventListener('finish', () => d.style.background = 'rgb(0,0,255)');</script></body>",
+    );
+    let mut plugin = Plugin::start();
+    plugin.wait_for("RendererReady", |c| c.renderer_ready.as_ref().map(|_| ()));
+    plugin.new_overlay(&url, 64, 64, 30);
+    plugin.wait_for_frame("animation finished", |f| close(f.rgba(10, 10), BLUE));
+}
+
+#[test]
 fn per_overlay_storage_is_isolated_and_persistent() {
     // localStorage and cookies written by one overlay process must survive a restart of that
     // overlay (same storage dir) and must not leak into another overlay (different dir).

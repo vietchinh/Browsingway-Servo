@@ -185,6 +185,9 @@ struct App {
     exit: Option<Result<(), String>>,
 }
 
+/// Element.animate() for overlays until Servo has the Web Animations API (see the file).
+const ANIMATE_SHIM: &str = include_str!("animate_shim.js");
+
 /// How long Servo may take to shut down (and save cookies) before the process exits anyway.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
@@ -451,6 +454,7 @@ impl App {
 
         let user_content = Rc::new(UserContentManager::new(&self.servo));
         user_content.add_script(Rc::new(UserScript::new(audio::SHIM.to_owned(), None)));
+        user_content.add_script(Rc::new(UserScript::new(ANIMATE_SHIM.to_owned(), None)));
 
         let webview = WebViewBuilder::new(&self.servo, frame.clone())
             .url(parse_url(&msg.url))
